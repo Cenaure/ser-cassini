@@ -1,0 +1,248 @@
+//! Stage H: exact integer people → site assignment for fixed capacities,
+//! by min-cost max-flow (spec §11).
+//!
+//! The spec folds the tiers {reserve, late} and walking time into one i64 cost
+//! with big-M weights and falls back to sequential LPs on overflow. Here the cost
+//! is the vector (tier₁, tier₂, walk) compared lexicographically: an ordered
+//! group, so shortest paths with potentials work unchanged, the optimum is the
+//! same as with exact weights, and no weight can overflow.
+
+use std::{cmp::Reverse, collections::BinaryHeap};
+
+use super::milp::{Objective, Problem, Solution};
+
+type Cost = [i64; 3];
+const ZERO: Cost = [0; 3];
+const INF: Cost = [i64::MAX; 3];
+
+fn add(a: Cost, b: Cost) -> Cost {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn sub(a: Cost, b: Cost) -> Cost {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+struct Arc {
+    to: usize,
+    cap: i64,
+    cost: Cost,
+}
+
+struct Net {
+    arcs: Vec<Arc>,
+    adj: Vec<Vec<usize>>,
+}
+
+impl Net {
+    fn new(n: usize) -> Self {
+        Self { arcs: Vec::new(), adj: vec![Vec::new(); n] }
+    }
+
+    fn add(&mut self, a: usize, b: usize, cap: i64, cost: Cost) -> usize {
+        let k = self.arcs.len();
+        self.arcs.push(Arc { to: b, cap, cost });
+        self.arcs.push(Arc { to: a, cap: 0, cost: sub(ZERO, cost) });
+        self.adj[a].push(k);
+        self.adj[b].push(k + 1);
+        k
+    }
+
+    fn flow(&self, k: usize) -> i64 {
+        self.arcs[k ^ 1].cap
+    }
+
+    /// Primal-dual min-cost max-flow: Dijkstra on reduced costs, then push along
+    /// all zero-reduced-cost paths before the next Dijkstra.
+    fn min_cost_max_flow(&mut self, s: usize, t: usize) {
+        let n = self.adj.len();
+        let mut pot = vec![ZERO; n];
+        let mut dist = vec![INF; n];
+        let mut seen = vec![false; n];
+        let mut next = vec![0usize; n];
+        loop {
+            dist.fill(INF);
+            dist[s] = ZERO;
+            let mut heap = BinaryHeap::new();
+            heap.push(Reverse((ZERO, s)));
+            while let Some(Reverse((d, u))) = heap.pop() {
+                if d > dist[u] {
+                    continue;
+                }
+                for &k in &self.adj[u] {
+                    let a = &self.arcs[k];
+                    if a.cap <= 0 {
+                        continue;
+                    }
+                    let nd = add(d, sub(add(a.cost, pot[u]), pot[a.to]));
+                    if nd < dist[a.to] {
+                        dist[a.to] = nd;
+                        heap.push(Reverse((nd, a.to)));
+                    }
+                }
+            }
+            if dist[t] == INF {
+                return;
+            }
+            for v in 0..n {
+                pot[v] = add(pot[v], if dist[v] < dist[t] { dist[v] } else { dist[t] });
+            }
+            loop {
+                seen.fill(false);
+                next.fill(0);
+                let pushed = self.push(s, t, i64::MAX, &pot, &mut seen, &mut next);
+                if pushed == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, u: usize, t: usize, limit: i64, pot: &[Cost], seen: &mut [bool], next: &mut [usize]) -> i64 {
+        if u == t {
+            return limit;
+        }
+        seen[u] = true;
+        let mut left = limit;
+        while next[u] < self.adj[u].len() && left > 0 {
+            let k = self.adj[u][next[u]];
+            let (to, cap, cost) = (self.arcs[k].to, self.arcs[k].cap, self.arcs[k].cost);
+            if cap > 0 && !seen[to] && sub(add(cost, pot[u]), pot[to]) == ZERO {
+                let d = self.push(to, t, left.min(cap), pot, seen, next);
+                if d > 0 {
+                    self.arcs[k].cap -= d;
+                    self.arcs[k ^ 1].cap += d;
+                    left -= d;
+                    continue;
+                }
+            }
+            next[u] += 1;
+        }
+        limit - left
+    }
+}
+
+pub struct FlowInput<'a> {
+    pub demand: &'a [i64],
+    /// Open capacity C_j minus people fixed there by an earlier run.
+    pub capacity: &'a [i64],
+    /// ⌊ρC_j⌋ minus fixed load, when the reserve tier is active.
+    pub reserve_free: Option<&'a [i64]>,
+    pub pairs: &'a [(usize, usize, u32)],
+    pub t0: u32,
+    /// Priority of the reserve tier relative to late (true = reserve first).
+    pub reserve_before_late: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlowResult {
+    /// People per pair, same order as `pairs`.
+    pub flow: Vec<i64>,
+    pub unserved: i64,
+    pub reserve: i64,
+    pub late: i64,
+    pub walk: i64,
+}
+
+pub fn assign(inp: &FlowInput) -> FlowResult {
+    let (ni, nj) = (inp.demand.len(), inp.capacity.len());
+    let (s, t) = (ni + nj, ni + nj + 1);
+    let mut net = Net::new(ni + nj + 2);
+    let tier = |reserve: i64, late: i64| if inp.reserve_before_late { [reserve, late, 0] } else { [late, reserve, 0] };
+    for (i, &d) in inp.demand.iter().enumerate() {
+        net.add(s, i, d.max(0), ZERO);
+    }
+    let pair_arcs: Vec<usize> = inp
+        .pairs
+        .iter()
+        .map(|&(i, j, tt)| {
+            let mut c = tier(0, (tt > inp.t0) as i64);
+            c[2] = tt as i64;
+            net.add(i, ni + j, inp.demand[i].max(0), c)
+        })
+        .collect();
+    let mut reserve_arcs = Vec::new();
+    for j in 0..nj {
+        let cap = inp.capacity[j].max(0);
+        match inp.reserve_free {
+            Some(free) => {
+                let a = free[j].clamp(0, cap);
+                net.add(ni + j, t, a, ZERO);
+                reserve_arcs.push(net.add(ni + j, t, cap - a, tier(1, 0)));
+            }
+            None => {
+                net.add(ni + j, t, cap, ZERO);
+            }
+        }
+    }
+    net.min_cost_max_flow(s, t);
+
+    let flow: Vec<i64> = pair_arcs.iter().map(|&k| net.flow(k)).collect();
+    let served: i64 = flow.iter().sum();
+    let late = inp.pairs.iter().zip(&flow).filter(|(p, _)| p.2 > inp.t0).map(|(_, f)| f).sum();
+    let walk = inp.pairs.iter().zip(&flow).map(|(p, f)| p.2 as i64 * f).sum();
+    FlowResult {
+        unserved: inp.demand.iter().map(|d| d.max(&0)).sum::<i64>() - served,
+        reserve: reserve_arcs.iter().map(|&k| net.flow(k)).sum(),
+        late,
+        walk,
+        flow,
+    }
+}
+
+/// Flow for the MILP's chosen sites (capacities from x, m).
+pub fn assign_for(p: &Problem, sol: &Solution) -> FlowResult {
+    let demand: Vec<i64> = p.demand.iter().map(|d| d.round() as i64).collect();
+    let cap: Vec<f64> = p
+        .sites
+        .iter()
+        .enumerate()
+        .map(|(j, s)| if sol.x[j] { s.base + s.q * sol.m[j] as f64 } else { 0.0 })
+        .collect();
+    let capacity: Vec<i64> =
+        cap.iter().zip(&p.sites).map(|(c, s)| (c.floor() - s.fixed_load).max(0.0) as i64).collect();
+    let reserve = p.order.iter().position(|&o| o == Objective::Reserve);
+    let late = p.order.iter().position(|&o| o == Objective::Late);
+    let free: Option<Vec<i64>> = reserve.map(|_| {
+        cap.iter().zip(&p.sites).map(|(c, s)| ((p.rho * c).floor() - s.fixed_load).max(0.0) as i64).collect()
+    });
+    let pairs: Vec<(usize, usize, u32)> = p.pairs.iter().map(|pr| (pr.i, pr.j, pr.t)).collect();
+    assign(&FlowInput {
+        demand: &demand,
+        capacity: &capacity,
+        reserve_free: free.as_deref(),
+        pairs: &pairs,
+        t0: p.t0,
+        reserve_before_late: match (reserve, late) {
+            (Some(r), Some(l)) => r < l,
+            _ => true,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_short_then_spills() {
+        let r = assign(&FlowInput {
+            demand: &[10, 5],
+            capacity: &[8, 100],
+            reserve_free: None,
+            pairs: &[(0, 0, 100), (0, 1, 500), (1, 0, 50), (1, 1, 2000)],
+            t0: 900,
+            reserve_before_late: true,
+        });
+        assert_eq!(r.unserved, 0);
+        assert_eq!(r.late, 0);
+        // District 1 is closer to site 0 than district 0 would gain by using it.
+        assert_eq!(r.flow, vec![3, 7, 5, 0]);
+        assert_eq!(r.walk, 3 * 100 + 7 * 500 + 5 * 50);
+    }
+
+    #[test]
+    fn empty() {
+        let r = assign(&FlowInput { demand: &[], capacity: &[], reserve_free: None, pairs: &[], t0: 900, reserve_before_late: true });
+        assert_eq!(r.unserved, 0);
+    }
+}

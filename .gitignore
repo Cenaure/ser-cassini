@@ -1,0 +1,12 @@
+.env
+.idea/
+__pycache__/
+
+# central-api (Rust)
+/central-api/target
+/central-api/data
+/central-api/evac_out
+
+# population-api (Python)
+/population-api/data
+/population-api/population_map.html

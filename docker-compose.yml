@@ -1,0 +1,35 @@
+# docker compose up --build
+#   central-api:    flood maps + evacuation detector (Rust)  → http://localhost:8080/api/meta
+#   population-api: ReliefGrid, GHSL population grid (Python) → http://localhost:8000
+# Caches stay on the host (./central-api/data, ./population-api/data) and are written as your user.
+# --no-prewarm: cities are built on first request / POST /api/prepare, not at startup.
+services:
+  central-api:
+    build: ./central-api
+    command: ["serve", "--no-prewarm"]
+    env_file: .env
+    environment:
+      RELIEFGRID_URL: http://population-api:8000
+    volumes:
+      - ./central-api/data:/app/data
+    ports:
+      - "8080:8080"
+    user: "${UID:-1000}:${GID:-1000}"
+    depends_on:
+      population-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  population-api:
+    build: ./population-api
+    volumes:
+      - ./population-api/data:/app/data
+    ports:
+      - "8000:8000"
+    user: "${UID:-1000}:${GID:-1000}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped

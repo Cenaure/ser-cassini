@@ -243,7 +243,9 @@ fn start_prepare(c: Arc<City>) {
 
 fn tile_progress(c: &City, dir: &str) -> String {
     let n = osm::tiles_for(c.cfg.bbox);
-    let done = std::fs::read_dir(c.cfg.path(dir)).map(|d| d.count()).unwrap_or(0);
+    let done = std::fs::read_dir(c.cfg.path(dir))
+        .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count())
+        .unwrap_or(0);
     format!("{done}/{} tiles", n * n)
 }
 

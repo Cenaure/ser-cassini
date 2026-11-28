@@ -4,7 +4,17 @@
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Public Overpass instances, tried in turn when one is overloaded (502/504 are common).
 /// `OVERPASS_URLS` (comma-separated) replaces the list, e.g. with a self-hosted instance.
@@ -77,11 +87,47 @@ fn number(s: Option<&String>) -> Option<f64> {
     s?.trim().trim_end_matches('m').trim().replace(',', ".").parse().ok()
 }
 
-/// Raw Overpass JSON for one query.
-fn query(http: &Client, q: &str) -> Result<Vec<u8>> {
-    let urls = overpass_urls();
-    for attempt in 0..(3 * urls.len() as u64) {
-        let url = &urls[attempt as usize % urls.len()];
+/// The mirror list plus when each one may be tried again. A mirror that fails is
+/// skipped by every worker and layer for `MIRROR_COOLDOWN`, so a hung mirror
+/// (accepts the connection, never answers) costs one timeout instead of one per tile.
+struct Mirrors {
+    urls: Vec<String>,
+    down_until: Mutex<Vec<Instant>>,
+}
+
+const MIRROR_COOLDOWN: Duration = Duration::from_secs(300);
+
+impl Mirrors {
+    /// Shared by the whole process.
+    fn get() -> &'static Mirrors {
+        static MIRRORS: OnceLock<Mirrors> = OnceLock::new();
+        MIRRORS.get_or_init(|| {
+            let urls = overpass_urls();
+            let down_until = Mutex::new(vec![Instant::now(); urls.len()]);
+            Mirrors { urls, down_until }
+        })
+    }
+
+    /// First healthy mirror from `preferred` on, else the one that recovers soonest.
+    fn pick(&self, preferred: usize) -> usize {
+        let (n, now, d) = (self.urls.len(), Instant::now(), self.down_until.lock().unwrap());
+        (0..n)
+            .map(|k| (preferred + k) % n)
+            .find(|&i| d[i] <= now)
+            .unwrap_or_else(|| (0..n).min_by_key(|&i| d[i]).unwrap())
+    }
+
+    fn mark_down(&self, i: usize) {
+        self.down_until.lock().unwrap()[i] = Instant::now() + MIRROR_COOLDOWN;
+    }
+}
+
+/// Raw Overpass JSON for one query, preferring mirror `start` and rotating on failure.
+fn query(http: &Client, mirrors: &Mirrors, start: usize, q: &str) -> Result<Vec<u8>> {
+    let n = mirrors.urls.len();
+    for attempt in 0..3 * n {
+        let i = mirrors.pick(start + attempt);
+        let url = &mirrors.urls[i];
         match http.post(url).form(&[("data", q)]).send() {
             Ok(r) if r.status().is_success() => return Ok(r.bytes()?.to_vec()),
             Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
@@ -90,19 +136,24 @@ fn query(http: &Client, q: &str) -> Result<Vec<u8>> {
             Ok(r) => bail!("Overpass error {} {}", r.status(), r.text().unwrap_or_default()),
             Err(e) => eprintln!("    {url}: {e} – trying next"),
         }
-        thread::sleep(Duration::from_secs((5 + 5 * attempt).min(60)));
+        mirrors.mark_down(i);
+        // Back off only once every mirror has failed in this round.
+        if (attempt + 1) % n == 0 {
+            thread::sleep(Duration::from_secs(10 * (attempt / n + 1) as u64));
+        }
     }
-    bail!("Overpass failed on all mirrors ({}); retry later or set OVERPASS_URLS", urls.join(", "))
+    bail!("Overpass failed on all mirrors ({}); retry later or set OVERPASS_URLS", mirrors.urls.join(", "))
 }
 
 /// Run `make_query(tile_bbox)` for every tile of the AOI and hand the parsed
-/// elements to `f`. Raw responses are kept in `tile_dir`, so an interrupted
-/// download resumes.
+/// elements to `f`. Missing tiles are downloaded in parallel, one worker per
+/// mirror (each starts on its own mirror and rotates on failure). Raw responses
+/// are kept in `tile_dir`, so an interrupted download resumes.
 fn for_each_tile(
     bbox: [f64; 4],
     tile_dir: &Path,
     label: &str,
-    make_query: impl Fn([f64; 4]) -> String,
+    make_query: impl Fn([f64; 4]) -> String + Sync,
     mut f: impl FnMut(Vec<Element>),
 ) -> Result<()> {
     fs::create_dir_all(tile_dir)?;
@@ -113,29 +164,62 @@ fn for_each_tile(
     let n = tiles_for(bbox);
     let [x0, y0, x1, y1] = bbox;
     let (dx, dy) = ((x1 - x0) / n as f64, (y1 - y0) / n as f64);
-    for ty in 0..n {
-        for tx in 0..n {
+    let tiles: Vec<([f64; 4], PathBuf)> = (0..n * n)
+        .map(|i| {
+            let (tx, ty) = (i % n, i / n);
             let tile = [
                 x0 + tx as f64 * dx,
                 y0 + ty as f64 * dy,
                 x0 + (tx + 1) as f64 * dx,
                 y0 + (ty + 1) as f64 * dy,
             ];
-            let path = tile_dir.join(format!("{tx}_{ty}.json"));
-            let raw = match fs::read(&path) {
-                Ok(raw) => raw,
-                Err(_) => {
-                    let raw = query(&http, &make_query(tile))?;
-                    fs::write(&path, &raw)?;
-                    raw
-                }
-            };
-            let elements = serde_json::from_slice::<OverpassResponse>(&raw)
-                .with_context(|| format!("parse {}", path.display()))?
-                .elements;
-            println!("    {label} tile {}/{}: {}", ty * n + tx + 1, n * n, elements.len());
-            f(elements);
+            (tile, tile_dir.join(format!("{tx}_{ty}.json")))
+        })
+        .collect();
+
+    let missing: Vec<&([f64; 4], PathBuf)> = tiles.iter().filter(|(_, p)| !p.exists()).collect();
+    if !missing.is_empty() {
+        let mirrors = Mirrors::get();
+        let workers = mirrors.urls.len().min(missing.len());
+        println!("    {label}: downloading {} of {} tiles, {workers} in parallel", missing.len(), tiles.len());
+        let (next, done, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(None));
+        let (http, missing, make_query) = (&http, &missing, &make_query);
+        let (next, done, failed) = (&next, &done, &failed);
+        thread::scope(|s| {
+            for w in 0..workers {
+                s.spawn(move || loop {
+                    // Stop taking tiles after a failure; what's cached so far is kept.
+                    if failed.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let Some((tile, path)) = missing.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    // Write to .part and rename, so a crash never leaves a truncated tile in the cache.
+                    let part = path.with_extension("json.part");
+                    let res = query(http, mirrors, w, &make_query(*tile))
+                        .and_then(|raw| Ok(fs::write(&part, raw).and_then(|_| fs::rename(&part, path))?));
+                    match res {
+                        Ok(()) => {
+                            let k = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            println!("    {label} downloaded {k}/{}", missing.len());
+                        }
+                        Err(e) => {
+                            failed.lock().unwrap().get_or_insert(e);
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.lock().unwrap().take() {
+            return Err(e);
         }
+    }
+
+    for (i, (_, path)) in tiles.iter().enumerate() {
+        let elements = serde_json::from_slice::<OverpassResponse>(&fs::read(path)?)
+            .with_context(|| format!("parse {}", path.display()))?
+            .elements;
+        println!("    {label} tile {}/{}: {}", i + 1, tiles.len(), elements.len());
+        f(elements);
     }
     Ok(())
 }

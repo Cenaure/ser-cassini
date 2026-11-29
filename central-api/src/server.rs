@@ -33,13 +33,15 @@ use crate::{
     evac::{self, config::Request, CityData},
     layers::{self, Config},
     osm::{self, Building},
-    reliefgrid,
+    predict, reliefgrid,
 };
 
 /// Refuse building requests larger than this; the client should zoom in.
 const MAX_BUILDINGS: usize = 60_000;
 /// Finished evacuation runs kept in memory.
 const MAX_JOBS: usize = 50;
+/// Flood predictions kept in memory (each holds its masks, ~5 bytes per cell).
+const MAX_PREDICTIONS: usize = 20;
 
 struct City {
     slug: String,
@@ -54,8 +56,11 @@ struct City {
     walk: Mutex<()>,
     sites: Mutex<()>,
     population: Mutex<()>,
+    rivers: Mutex<()>,
     /// Detector inputs on the UTM grid, built once from the layers above.
     evac: RwLock<Option<Arc<CityData>>>,
+    /// Flood predictor inputs (terrain, river stems), built on the first prediction.
+    predict_base: Mutex<Option<Arc<predict::Base>>>,
     preparing: AtomicBool,
     prepare_error: std::sync::Mutex<Option<String>>,
 }
@@ -72,6 +77,15 @@ struct Job {
     state: JobState,
 }
 
+struct StoredPrediction {
+    city: String,
+    created: Instant,
+    json: Arc<Value>,
+    png: Arc<Vec<u8>>,
+    prediction: Arc<predict::Prediction>,
+    base: Arc<predict::Base>,
+}
+
 struct App {
     base: Config,
     /// Cache root; each city's directory is `cities::dir_for(root, slug)`.
@@ -79,6 +93,7 @@ struct App {
     default_slug: String,
     cities: Mutex<HashMap<String, Arc<City>>>,
     jobs: std::sync::Mutex<HashMap<String, Job>>,
+    predictions: std::sync::Mutex<HashMap<String, StoredPrediction>>,
     next_job: AtomicU64,
     /// HiGHS is multi-threaded; run at most two optimisations at once.
     solvers: Semaphore,
@@ -138,7 +153,9 @@ impl App {
             walk: Mutex::new(()),
             sites: Mutex::new(()),
             population: Mutex::new(()),
+            rivers: Mutex::new(()),
             evac: RwLock::new(None),
+            predict_base: Mutex::new(None),
             preparing: AtomicBool::new(false),
             prepare_error: std::sync::Mutex::new(None),
         });
@@ -221,6 +238,8 @@ async fn prepare_evac(c: &City) -> Result<()> {
     let cfg = c.cfg.clone();
     let data = tokio::task::spawn_blocking(move || evac::prepare(&cfg)).await??;
     *c.evac.write().await = Some(Arc::new(data));
+    // The predictor reads the detector grid and reference water: rebuild it lazily.
+    *c.predict_base.lock().await = None;
     Ok(())
 }
 
@@ -266,6 +285,8 @@ async fn readiness(c: &City) -> Value {
             "walk_network": if has("walk_ways.json") { json!(true) } else { json!(tile_progress(c, "osm_walk")) },
             "sites": if has("sites_osm.json") { json!(true) } else { json!(tile_progress(c, "osm_sites")) },
             "population": if has("population_ghsl.json") { json!("ghsl") } else if reliefgrid::url().is_some() { json!(false) } else { json!("osm_estimate") },
+            "rivers": has(predict::RIVERS_FILE),
+            "gedtm30": has("gedtm30.tif") || std::env::var("GEDTM30_PATH").is_ok(),
         },
     })
 }
@@ -480,10 +501,10 @@ fn not_ready(status: Value) -> ApiError {
 }
 
 /// Optimisation on a dedicated thread with a large stack (the flow search recurses).
-async fn compute(data: Arc<CityData>, req: Request) -> Result<evac::Output> {
+async fn compute(data: Arc<CityData>, req: Request, prediction: Option<Arc<predict::Prediction>>) -> Result<evac::Output> {
     let (tx, rx) = oneshot::channel();
     std::thread::Builder::new().name("evac".into()).stack_size(256 << 20).spawn(move || {
-        let _ = tx.send(evac::run(&data, &req));
+        let _ = tx.send(evac::run_with(&data, &req, prediction.as_deref()));
     })?;
     rx.await.map_err(|_| anyhow!("evacuation worker crashed"))?
 }
@@ -531,10 +552,23 @@ async fn submit(app: Shared, city: Option<&str>, req: Request, wait: bool) -> Re
         }
         jobs.insert(id.clone(), Job { city: c.slug.clone(), started: Instant::now(), state: JobState::Running });
     }
-    let (app2, id2, slug, name) = (app.clone(), id.clone(), c.slug.clone(), c.name.clone());
+    let (app2, id2, slug, name, c2) = (app.clone(), id.clone(), c.slug.clone(), c.name.clone(), c.clone());
     let task = tokio::spawn(async move {
         let _permit = app2.solvers.acquire().await;
-        let state = match compute(data, req).await {
+        // A predicted flood is computed first (gauges resolved, V4/V5 run).
+        let prediction = match req.flood.as_ref().and_then(|f| f.prediction.clone()) {
+            Some(pr) => match run_prediction(&c2, data.clone(), pr).await {
+                Ok((p, _, _)) => Some(p),
+                Err(e) => {
+                    if let Some(j) = app2.jobs.lock().unwrap().get_mut(&id2) {
+                        j.state = JobState::Failed(format!("prediction: {e:#}"));
+                    }
+                    return;
+                }
+            },
+            None => None,
+        };
+        let state = match compute(data, req, prediction).await {
             Ok(out) => {
                 let mut v = out.json;
                 v["id"] = json!(id2);
@@ -622,6 +656,46 @@ async fn evacuation_get(State(app): State<Shared>, Query(q): Query<EvacGetQuery>
     submit(app, q.city.as_deref(), req, q.wait.unwrap_or(true)).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SitesQuery {
+    city: Option<String>,
+    /// Sub-area min_lon,min_lat,max_lon,max_lat.
+    aoi: Option<String>,
+    /// Overrides of the site rules (config defaults otherwise).
+    min_hand_m: Option<f64>,
+    min_station_capacity: Option<f64>,
+}
+
+/// Every evacuation spot the site rules accept, without a flood or a solve.
+async fn evacuation_sites(State(app): State<Shared>, Query(q): Query<SitesQuery>) -> Result<Response, ApiError> {
+    let mut cfg = evac::config::Config::default();
+    if let Some(h) = q.min_hand_m {
+        cfg.plan_min_hand_m = Some(h);
+    }
+    if let Some(c) = q.min_station_capacity {
+        cfg.min_station_capacity = Some(c);
+    }
+    cfg.validate().map_err(|e| bad_request(format!("{e:#}")))?;
+    let aoi: Option<[f64; 4]> = match q.aoi {
+        Some(a) => {
+            let v: Vec<f64> = a.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            Some(v.try_into().map_err(|_| bad_request("aoi needs 4 numbers"))?)
+        }
+        None => None,
+    };
+    let c = app.city(q.city.as_deref()).await?;
+    let Some(data) = c.evac.read().await.clone() else {
+        start_prepare(c.clone());
+        return Err(not_ready(readiness(&c).await));
+    };
+    let mut v = tokio::task::spawn_blocking(move || evac::catalogue::catalogue(&data, &cfg, aoi))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    v["city"] = json!({ "slug": c.slug, "name": c.name });
+    Ok(Json(v).into_response())
+}
+
 async fn evacuation_job(State(app): State<Shared>, Path(id): Path<String>) -> Result<Response, ApiError> {
     let jobs = app.jobs.lock().unwrap();
     let job = jobs.get(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, json!({ "error": format!("no run {id}") })))?;
@@ -658,10 +732,178 @@ async fn evacuation_schema() -> Json<Value> {
             "preinstalled": [{ "site": "way/123456", "modules": 4 }],
             "site_status": { "way/123456": "operational" }
         },
+        "example_prediction": {
+            "config": { "mode": "respond", "modules_available": 50 },
+            "flood": { "prediction": "… replay_request from POST /api/prediction (gauges with prescribed stages) …" }
+        },
         "example_synthetic": { "config": { "mode": "respond", "modules_available": 50 }, "flood": { "synthetic_rise_m": 3.0 } },
         "example_plan": { "config": { "mode": "plan", "modules_available": 300, "district_cell_m": 400 } },
         "population_table": { "districts": [{ "id": "praha-1", "lon": 14.42, "lat": 50.087, "population": 29000 }] },
     }))
+}
+
+// ---------- flood prediction ----------
+
+/// The predictor inputs of a city (rivers fetched from Overpass on first use).
+async fn predict_base(c: &City, data: Arc<CityData>) -> Result<Arc<predict::Base>> {
+    let mut slot = c.predict_base.lock().await;
+    if let Some(b) = slot.as_ref() {
+        return Ok(b.clone());
+    }
+    ensure(c, &c.rivers, predict::RIVERS_FILE, layers::fetch_rivers).await?;
+    let cfg = c.cfg.clone();
+    let base = Arc::new(tokio::task::spawn_blocking(move || predict::Base::build(&cfg, &data)).await??);
+    *slot = Some(base.clone());
+    Ok(base)
+}
+
+/// Gauges resolved (network) and the model run off the async runtime.
+async fn run_prediction(
+    c: &City,
+    data: Arc<CityData>,
+    req: predict::Request,
+) -> Result<(Arc<predict::Prediction>, Arc<predict::Base>, predict::Request)> {
+    let base = predict_base(c, data).await?;
+    let b = base.clone();
+    let (p, replay) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (gauges, notes) = predict::resolve_gauges(&req, b.bbox);
+        let p = predict::predict(&b, &req, &gauges, &notes)?;
+        let replay = predict::replay_request(&req, &p, &gauges);
+        Ok((p, replay))
+    })
+    .await??;
+    Ok((Arc::new(p), base, replay))
+}
+
+/// Live gauges for a city (ČHMÚ, PEGELONLINE) with readings, forecast and flood
+/// levels; no model run, and the city need not be prepared.
+async fn prediction_gauges(State(app): State<Shared>, Query(cq): Query<CityParam>) -> Result<Json<Value>, ApiError> {
+    let c = app.city(cq.city.as_deref()).await?;
+    let bbox = c.cfg.bbox;
+    let (gauges, notes) = tokio::task::spawn_blocking(move || predict::resolve_gauges(&predict::Request::default(), bbox)).await.map_err(|e| anyhow!(e))?;
+    let now = chrono::Utc::now();
+    let scenarios: Vec<Value> = gauges
+        .iter()
+        .map(|g| {
+            let at = |kind| predict::stage::resolve(g, &predict::stage::Scenario { kind, ..Default::default() }, now);
+            let live = at(predict::stage::ScenarioType::Live);
+            let trend = at(predict::stage::ScenarioType::LiveTrend);
+            let fc = at(predict::stage::ScenarioType::ExternalForecast);
+            let forecast_max = g.forecast.iter().map(|r| r.stage_m).fold(f64::NAN, f64::max);
+            json!({
+                "station_id": g.station_id, "name": g.name, "river": g.river,
+                "longitude": g.longitude, "latitude": g.latitude,
+                "gauge_zero_m": g.gauge_zero_m, "vertical_datum": g.vertical_datum,
+                "baseline_stage_m": g.baseline_stage_m, "flood_levels": g.flood_levels,
+                "provider": g.provider, "url": g.url,
+                "latest_stage_m": live.observed_stage_m, "latest_at": live.observed_at,
+                "trend_m_per_h": trend.trend_m_per_h, "trend_60min_stage_m": trend.stage_m,
+                "forecast_max_stage_m": if forecast_max.is_finite() { json!(forecast_max) } else { Value::Null },
+                "forecast_60min_stage_m": fc.stage_m,
+                "forecast": g.forecast.iter().map(|r| json!([r.timestamp, r.stage_m])).collect::<Vec<_>>(),
+                "recent": g.measurements.iter().rev().take(36).rev().map(|r| json!([r.timestamp, r.stage_m])).collect::<Vec<_>>(),
+                "flags": live.flags,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "city": { "slug": c.slug, "name": c.name }, "gauges": scenarios, "notes": notes, "fetched": now.to_rfc3339() })))
+}
+
+#[derive(Deserialize)]
+struct PredictQuery {
+    city: Option<String>,
+}
+
+/// Run a prediction (body = `predict::Request`); returns the manifest, gauges and
+/// the `replay_request` to pass as `flood.prediction` of an evacuation run.
+async fn prediction_post(State(app): State<Shared>, Query(q): Query<PredictQuery>, body: Bytes) -> Result<Response, ApiError> {
+    let req: predict::Request = if body.iter().all(u8::is_ascii_whitespace) {
+        predict::Request::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| bad_request(format!("request body: {e}")))?
+    };
+    req.validate().map_err(|e| bad_request(format!("{e:#}")))?;
+    let c = app.city(q.city.as_deref()).await?;
+    let Some(data) = c.evac.read().await.clone() else {
+        start_prepare(c.clone());
+        return Err(not_ready(readiness(&c).await));
+    };
+    let t = Instant::now();
+    let (p, base, replay) = run_prediction(&c, data, req).await.map_err(|e| bad_request(format!("{e:#}")))?;
+    let id = format!("p{:x}{:04x}", chrono::Utc::now().timestamp_millis(), app.next_job.fetch_add(1, Ordering::Relaxed) & 0xffff);
+    let (p2, b2) = (p.clone(), base.clone());
+    let png = tokio::task::spawn_blocking(move || predict::export::zones_png(&p2, &b2.grid, b2.bbox, b2.png_size))
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let mut v = p.manifest.clone();
+    v["id"] = json!(id);
+    v["city"] = json!({ "slug": c.slug, "name": c.name });
+    v["seconds"] = json!((t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+    v["gauges"] = serde_json::to_value(&p.gauges).map_err(|e| anyhow!(e))?;
+    v["replay_request"] = serde_json::to_value(&replay).map_err(|e| anyhow!(e))?;
+    v["overlay"] = json!({
+        "url": format!("/api/prediction/{id}/zones.png"),
+        "bounds": base.bbox,
+        "legend": { "high_risk": "#d7301f", "potential_flood": "#fd8d3c", "unknown": "#9a9a9a", "water": "#1f4e9c", "candidate": "transparent (not certified safe)" },
+    });
+    v["links"] = json!(["zones.png", "zones.geojson", "context.geojson", "v5_risk.tif", "risk_zones.tif", "stage_m.tif", "depth_proxy_m.tif", "terrain_correction_m.tif"]
+        .iter()
+        .map(|f| (f.to_string(), json!(format!("/api/prediction/{id}/{f}"))))
+        .collect::<serde_json::Map<_, _>>());
+    println!("[{}] prediction {id}: {} gauges, V5 {} km² in {}s", c.slug, v["gauges_used"], v["areas_km2"]["v5_union"], v["seconds"]);
+    let v = Arc::new(v);
+    {
+        let mut store = app.predictions.lock().unwrap();
+        if store.len() >= MAX_PREDICTIONS {
+            if let Some(k) = store.iter().min_by_key(|(_, s)| s.created).map(|(k, _)| k.clone()) {
+                store.remove(&k);
+            }
+        }
+        store.insert(id, StoredPrediction { city: c.slug.clone(), created: Instant::now(), json: v.clone(), png: Arc::new(png), prediction: p, base });
+    }
+    Ok(Json(v.as_ref().clone()).into_response())
+}
+
+async fn prediction_get(State(app): State<Shared>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let store = app.predictions.lock().unwrap();
+    let s = store.get(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, json!({ "error": format!("no prediction {id}") })))?;
+    Ok(Json(s.json.as_ref().clone()).into_response())
+}
+
+async fn prediction_file(State(app): State<Shared>, Path((id, file)): Path<(String, String)>) -> Result<Response, ApiError> {
+    let (p, base, png, city) = {
+        let store = app.predictions.lock().unwrap();
+        let s = store.get(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, json!({ "error": format!("no prediction {id}") })))?;
+        (s.prediction.clone(), s.base.clone(), s.png.clone(), s.city.clone())
+    };
+    if file == "zones.png" {
+        return Ok(([(header::CONTENT_TYPE, "image/png")], png.as_ref().clone()).into_response());
+    }
+    let f = file.clone();
+    let out = tokio::task::spawn_blocking(move || -> Result<Option<(&'static str, Vec<u8>)>> {
+        use predict::export as ex;
+        let g = &base.grid;
+        let tif = "image/tiff";
+        Ok(Some(match f.as_str() {
+            "zones.geojson" => ("application/geo+json", ex::zones_geojson(&p, g, 4.0)?.to_string().into_bytes()),
+            "context.geojson" => ("application/geo+json", ex::context_geojson(&p).to_string().into_bytes()),
+            "v5_risk.tif" => (tif, ex::v5_tiff(&p, g)?),
+            "risk_zones.tif" => (tif, ex::zones_tiff(&p, g)?),
+            "stage_m.tif" => (tif, ex::f32_tiff(&p.stage_used, g, "scenario stage + margin, m")?),
+            "depth_proxy_m.tif" => (tif, ex::f32_tiff(&p.masks.depth_m, g, "V4 depth proxy (scenario), m")?),
+            "terrain_correction_m.tif" => (tif, ex::f32_tiff(&p.masks.correction_m, g, "V4 terrain lowering, m")?),
+            _ => return Ok(None),
+        }))
+    })
+    .await
+    .map_err(|e| anyhow!(e))??;
+    match out {
+        Some((ct, bytes)) => {
+            let disp = format!("inline; filename=\"{city}_{id}_{file}\"");
+            Ok(([(header::CONTENT_TYPE, ct.to_string()), (header::CONTENT_DISPOSITION, disp)], bytes).into_response())
+        }
+        None => Err(ApiError(StatusCode::NOT_FOUND, json!({ "error": format!("unknown file {file}") }))),
+    }
 }
 
 /// Periodically refresh water when Sentinel-1 has a newer scene than the cache.
@@ -720,6 +962,7 @@ pub async fn serve(cfg: Config, root: std::path::PathBuf, slug: String, port: u1
         default_slug: slug,
         cities: Mutex::new(HashMap::new()),
         jobs: std::sync::Mutex::new(HashMap::new()),
+        predictions: std::sync::Mutex::new(HashMap::new()),
         next_job: AtomicU64::new(0),
         solvers: Semaphore::new(2),
     });
@@ -739,8 +982,13 @@ pub async fn serve(cfg: Config, root: std::path::PathBuf, slug: String, port: u1
         .route("/api/refresh", post(refresh))
         .route("/api/evacuation", get(evacuation_get).post(evacuation_post))
         .route("/api/evacuation/schema", get(evacuation_schema))
+        .route("/api/evacuation/sites", get(evacuation_sites))
         .route("/api/evacuation/{id}", get(evacuation_job))
         .route("/api/evacuation/{id}/{file}", get(evacuation_file))
+        .route("/api/prediction", post(prediction_post))
+        .route("/api/prediction/gauges", get(prediction_gauges))
+        .route("/api/prediction/{id}", get(prediction_get))
+        .route("/api/prediction/{id}/{file}", get(prediction_file))
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .with_state(app);

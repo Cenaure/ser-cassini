@@ -7,6 +7,7 @@
 //! request: flood state → network update → demand → sites → MILP → flow → output.
 
 pub mod assumptions;
+pub mod catalogue;
 pub mod config;
 pub mod demand;
 pub mod flood;
@@ -41,6 +42,13 @@ pub struct CityData {
     pub grid: GridSpec,
     pub dem: Vec<f32>,
     pub reference_water: Vec<bool>,
+    /// Cells a bridge must not cross under `bridge: block_water`: reference water
+    /// plus channels draining ≥ `RIVER_AREA_M2`, dilated by one cell. The S1 mask
+    /// alone has gaps under bridges (bright decks), the DEM flow lines do not.
+    pub river: Vec<bool>,
+    /// HAND to the river (reference water + channels ≥ `RIVER_AREA_M2`): who has
+    /// to leave in `plan` (`plan_demand_max_hand_m`).
+    pub hand_flood_plain: Vec<f32>,
     /// Sentinel-1 no-data cells.
     pub nodata: Vec<bool>,
     pub hand: hand::Hand,
@@ -59,6 +67,11 @@ pub struct CityData {
 }
 
 /// Layer files the detector reads from the city cache.
+/// Catchment (within the city grid) from which a DEM channel counts as a river
+/// for bridges. Prague: 20–100 km² close the same 73 central bridge edges (all
+/// Vltava crossings); 1000 km² misses most, the grid holds only part of the basin.
+const RIVER_AREA_M2: f64 = 50e6;
+
 pub const FILES: [&str; 5] = ["terrain_dem.tif", "water_mask.tif", "buildings.json", "walk_ways.json", "sites_osm.json"];
 
 pub fn prepare(cfg: &layers::Config) -> Result<CityData> {
@@ -81,7 +94,17 @@ pub fn prepare(cfg: &layers::Config) -> Result<CityData> {
     let defaults = config::Config::default();
     let hand = hand::compute(&g, &dem, &reference_water, defaults.channel_area_km2 * 1e6);
     let hand_river = hand::compute(&g, &dem, &reference_water, f64::INFINITY).hand;
+    let hand_flood_plain = hand::compute(&g, &dem, &reference_water, RIVER_AREA_M2).hand;
     let (land, _) = grid::label_components(&g, |i| !reference_water[i]);
+    let mut river = vec![false; g.len()];
+    for i in (0..g.len()).filter(|&i| reference_water[i] || hand.drained_m2[i] as f64 >= RIVER_AREA_M2) {
+        river[i] = true;
+        for (dr, dc) in grid::NEIGHBOURS8 {
+            if let Some(k) = g.offset(i, dr, dc) {
+                river[k] = true;
+            }
+        }
+    }
 
     let buildings: Vec<osm::Building> = serde_json::from_slice(&fs::read(cfg.path("buildings.json"))?)?;
     let mut population = vec![0f32; g.len()];
@@ -119,6 +142,8 @@ pub fn prepare(cfg: &layers::Config) -> Result<CityData> {
         grid: g,
         dem,
         reference_water,
+        river,
+        hand_flood_plain,
         nodata,
         hand,
         hand_river,
@@ -172,7 +197,7 @@ fn distribute(g: &GridSpec, cells: &[[f64; 3]], cell_m: f64, weight: &[f32], wat
 }
 
 /// (Multi)Polygons from GeoJSON (Geometry, Feature or FeatureCollection) → UTM rings.
-fn polygons(v: &Value, g: &GridSpec) -> Result<Vec<Vec<Vec<[f64; 2]>>>> {
+pub(crate) fn polygons(v: &Value, g: &GridSpec) -> Result<Vec<Vec<Vec<[f64; 2]>>>> {
     fn ring(r: &Value, g: &GridSpec) -> Result<Vec<[f64; 2]>> {
         r.as_array()
             .context("ring must be an array")?
@@ -215,6 +240,47 @@ fn polygons(v: &Value, g: &GridSpec) -> Result<Vec<Vec<Vec<[f64; 2]>>>> {
     Ok(out)
 }
 
+/// Candidates excluded by a predicted flood, by cause (overlapping counts;
+/// `access` only counts sites not already excluded by a hazard).
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct PredictionExclusions {
+    pub candidates: usize,
+    pub v4: usize,
+    pub hand_only: usize,
+    pub unknown: usize,
+    pub permanent_water: usize,
+    pub access: usize,
+    pub any: usize,
+}
+
+/// Flood state from predicted zones: S1 water stays PERMANENT_WATER; red → FLOODED
+/// with WSE = stage + margin and the V4 depth proxy; orange → AT_RISK; gray → UNKNOWN.
+fn predicted_state(city: &CityData, p: &crate::predict::Prediction) -> (Vec<State>, flood::FloodResult) {
+    use crate::predict::model::Zone;
+    let n = city.grid.len();
+    let mut state = vec![State::Dry; n];
+    let mut wse = vec![f32::NAN; n];
+    let mut depth = vec![f32::NAN; n];
+    for i in 0..n {
+        state[i] = if city.reference_water[i] {
+            State::PermanentWater
+        } else {
+            match p.zones[i] {
+                Zone::HighRisk => State::Flooded,
+                Zone::PotentialFlood => State::AtRisk,
+                Zone::Unknown => State::Unknown,
+                Zone::Candidate => State::Dry,
+            }
+        };
+        if p.masks.v4[i] {
+            wse[i] = p.stage_used[i];
+            depth[i] = p.masks.depth_m[i];
+        }
+    }
+    let fr = flood::FloodResult { state: state.clone(), wse, depth, components: 0, components_without_wse: 0, inferred_cells: 0 };
+    (state, fr)
+}
+
 pub(crate) struct Warn(Vec<Value>);
 
 impl Warn {
@@ -232,10 +298,14 @@ pub(crate) struct Run<'a> {
     pub flood_source: Option<String>,
     pub districts: Vec<demand::District>,
     pub district_snap: Vec<Option<Snap>>,
+    pub site_snap: Vec<Option<Snap>>,
+    pub edges: Vec<network::EdgeState>,
     pub sites: Vec<sites::Site>,
     pub site_geo: Vec<sites::SiteGeo>,
     pub site_status: Vec<sites::StatusResult>,
     pub eligible: Vec<bool>,
+    /// Eligible only as a fallback site (below min_station_capacity).
+    pub fallback_site: Vec<bool>,
     pub ineligible: Vec<Option<String>>,
     pub pre_modules: Vec<Option<u32>>,
     pub problem: milp::Problem,
@@ -246,12 +316,30 @@ pub(crate) struct Run<'a> {
     pub fixed: Vec<(usize, usize, f64)>,
     pub milp: milp::MilpResult,
     pub flow: Option<flow::FlowResult>,
+    /// Predicted flood and the candidate exclusions it caused.
+    pub prediction: Option<(&'a crate::predict::Prediction, PredictionExclusions)>,
     pub edge_stats: network::EdgeStats,
     pub warnings: Warn,
     pub seconds: f64,
 }
 
+/// A run without a predicted flood (spec tests).
+#[allow(dead_code)]
 pub fn run(city: &CityData, req: &Request) -> Result<Output> {
+    run_with(city, req, None)
+}
+
+/// Distance from the domain edge within which a street node counts as "outside"
+/// for the supply-route check of a predicted flood.
+const ACCESS_EDGE_M: f64 = 300.0;
+
+/// A site snaps to a node in a live network piece of at least this many nodes
+/// when one is within reach (not a courtyard path or a cut-off fragment).
+const SNAP_MIN_COMPONENT: u32 = 200;
+
+/// `prediction` is the computed `flood.prediction` (the caller resolves gauges,
+/// which needs the network, and runs the predictor).
+pub fn run_with(city: &CityData, req: &Request, prediction: Option<&crate::predict::Prediction>) -> Result<Output> {
     let start = Instant::now();
     req.validate()?;
     let cfg = &req.config;
@@ -270,7 +358,29 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
             (flood::base_states(g, &inp), None)
         }
         Mode::Respond => {
-            let f = req.flood.as_ref().context("respond needs `flood` (extent GeoJSON or synthetic_rise_m)")?;
+            let f = req.flood.as_ref().context("respond needs `flood` (extent GeoJSON, synthetic_rise_m or prediction)")?;
+            if f.prediction.is_some() {
+                let p = prediction.context("flood.prediction must be computed by the caller (server / CLI)")?;
+                let (st, fr) = predicted_state(city, p);
+                flood_source = Some(format!(
+                    "PREDICTION: DETECTOR {} ({}), {} gauges, {}",
+                    crate::predict::MODEL_VERSION,
+                    crate::predict::EXCLUSION_POLICY,
+                    p.gauges.iter().filter(|g| g.usable).count(),
+                    p.manifest["scenario_type"].as_str().unwrap_or("")
+                ));
+                warnings.add(
+                    "PREDICTED_FLOOD",
+                    "flood extent is a static V5 screening envelope from gauge stages (not an observation, not validated): \
+                     red V4 = FLOODED, orange HAND-only = AT_RISK, gray = UNKNOWN",
+                );
+                for w in p.manifest["warnings"].as_array().into_iter().flatten() {
+                    if w["code"] != "EXPERIMENTAL" {
+                        warnings.add(&format!("PREDICTION_{}", w["code"].as_str().unwrap_or("")), w["message"].as_str().unwrap_or(""));
+                    }
+                }
+                (st, Some(fr))
+            } else {
             let mut flooded = vec![false; n];
             if let Some(ext) = &f.extent {
                 grid::rasterize(g, &polygons(ext, g)?, &mut flooded);
@@ -324,8 +434,13 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
                 warnings.add("DEPTH_QUALITY_NONE", format!("{} water bodies have too few shore cells for a WSE", r.components_without_wse));
             }
             (r.state.clone(), Some(r))
+            }
         }
     };
+    // A predicted flood is a safety screen: AT_RISK (orange) and any UNKNOWN cell
+    // near a site rule it out (spec V5 §7.1), whatever the request's thresholds.
+    let predicted = prediction.is_some() && req.flood.as_ref().is_some_and(|f| f.prediction.is_some());
+    let cfg_sites = if predicted { config::Config { at_risk_sites_unusable: true, unknown_share: 0.0, ..cfg.clone() } } else { cfg.clone() };
 
     // Distance to, and WSE of, the nearest FLOODED* cell.
     let (dist_to_flood, nearest_wse, near_tunnel) = if let Some(fr) = &flood_res {
@@ -353,11 +468,18 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
     };
 
     // ---------- D: network flood update ----------
+    // A predicted flood has not arrived: streets in it stay open (flagged AT_RISK)
+    // so residents can walk out; tunnels near it and river bridges stay closed.
+    let net_state: Vec<State> = if predicted {
+        state.iter().map(|&s| if s.is_flood() { State::AtRisk } else { s }).collect()
+    } else {
+        state.clone()
+    };
     let layers = match (&flood_res, &near_tunnel) {
-        (Some(fr), Some(t)) => Some(network::FloodLayers { state: &state, depth: &fr.depth, near_flood_tunnel: t }),
+        (Some(fr), Some(t)) => Some(network::FloodLayers { state: &net_state, depth: &fr.depth, near_flood_tunnel: t }),
         _ => None,
     };
-    let (edges, edge_stats) = network::update_edges(&city.net, g, &city.dem, layers.as_ref(), cfg);
+    let (edges, edge_stats) = network::update_edges(&city.net, g, &city.dem, &city.river, layers.as_ref(), cfg);
     let mut live_degree = vec![0u32; city.net.xy.len()];
     for (e, s) in city.net.edges.iter().zip(&edges) {
         if s.open {
@@ -374,32 +496,40 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         let dlon = dlat / lat.to_radians().cos();
         lon >= aoi[0] - dlon && lon <= aoi[2] + dlon && lat >= aoi[1] - dlat && lat <= aoi[3] + dlat
     };
-    let fc = dist_to_flood.as_ref().map(|d| demand::FloodContext { state: &state, dist_to_flood: d });
+    let fc = dist_to_flood.as_ref().map(|d| demand::FloodContext { state: &state, dist_to_flood: d, pre_event: predicted });
     let mut districts = match &req.districts {
-        Some(rows) => demand::from_table(rows, g, &city.land, fc.as_ref(), cfg),
-        None => demand::from_raster(g, &city.population, &city.land, fc.as_ref(), cfg),
+        Some(rows) => demand::from_table(rows, g, &city.land, fc.as_ref(), &city.hand_flood_plain, cfg),
+        None => demand::from_raster(g, &city.population, &city.land, fc.as_ref(), &city.hand_flood_plain, cfg),
     };
     districts.retain(|d| in_aoi(d.xy, 0.0) && (d.demand > 0.0 || d.rescue > 0.0));
     if districts.is_empty() {
         warnings.add("NO_DEMAND", "no population with walking demand in the AOI");
     }
 
-    // Snap to the nearest live node in the same land component, without crossing water.
+    // Snap to the nearest live node in the same land component, without crossing
+    // water, preferring nodes for which `prefer` holds (the nearest live node can
+    // lie on a street fragment cut off by closed tunnels or bridges).
     let crosses_water = |a: [f64; 2], b: [f64; 2]| {
-        network::sample(&[a, b], cfg.edge_sample_m).into_iter().any(|p| g.cell_of(p).is_some_and(|i| state[i].is_water()))
+        network::sample(&[a, b], cfg.edge_sample_m).into_iter().any(|p| g.cell_of(p).is_some_and(|i| net_state[i].is_water()))
     };
-    let snap = |xy: [f64; 2], comp: u32| -> Option<Snap> {
-        city.net.near(xy, cfg.snap_m).into_iter().find_map(|(node, d)| {
-            let p = city.net.xy[node as usize];
-            let node_comp = g.cell_of(p).map_or(u32::MAX, |i| city.land[i]);
-            let ok = live_degree[node as usize] > 0 && (comp == u32::MAX || node_comp == comp) && !crosses_water(xy, p);
-            ok.then(|| Snap { node, dist_m: d, access_s: d / cfg.walk_speed_mps })
-        })
+    let (net_comp, net_comp_size) = network::live_components(&city.net, &edges);
+    let snap = |xy: [f64; 2], comp: u32, prefer: &dyn Fn(u32) -> bool| -> Option<Snap> {
+        let ok: Vec<(u32, f64)> = city
+            .net
+            .near(xy, cfg.snap_m)
+            .into_iter()
+            .filter(|&(node, _)| {
+                let p = city.net.xy[node as usize];
+                let node_comp = g.cell_of(p).map_or(u32::MAX, |i| city.land[i]);
+                live_degree[node as usize] > 0 && (comp == u32::MAX || node_comp == comp) && !crosses_water(xy, p)
+            })
+            .collect();
+        let (node, d) = ok.iter().find(|&&(n, _)| prefer(n)).or(ok.first()).copied()?;
+        Some(Snap { node, dist_m: d, access_s: d / cfg.walk_speed_mps })
     };
-    let district_snap: Vec<Option<Snap>> = districts.iter().map(|d| snap(d.xy, d.comp)).collect();
 
     // ---------- F: sites ----------
-    let reach_m = cfg.t_max_s as f64 * cfg.walk_speed_mps;
+    let reach_m = cfg.reach_s() as f64 * cfg.walk_speed_mps;
     let mut site_list: Vec<sites::Site> = city.osm_sites.iter().filter_map(|s| sites::Site::from_osm(s, g)).collect();
     site_list.extend(req.sites.iter().map(|r| sites::Site::from_row(r, g)));
     let pre: HashMap<&str, u32> = req.preinstalled.iter().map(|p| (p.site.as_str(), p.modules)).collect();
@@ -412,36 +542,60 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
     let site_status: Vec<sites::StatusResult> = site_list
         .iter()
         .zip(&site_geo)
-        .map(|(s, geo)| sites::status(geo, s, g, req.site_status.get(&s.id).copied(), sf.as_ref(), cfg))
+        .map(|(s, geo)| sites::status(geo, s, g, req.site_status.get(&s.id).copied(), sf.as_ref(), &cfg_sites))
         .collect();
     // Why a usable-status site is not a candidate (None = eligible).
-    let ineligible: Vec<Option<String>> = site_list
+    let mut ineligible: Vec<Option<String>> = site_list
         .iter()
         .zip(&site_geo)
-        .map(|(s, geo)| {
-            if !s.suitable.unwrap_or(cfg.assume_osm_sites_suitable) {
-                return Some("not suitable".into());
-            }
-            if let (Mode::Plan, Some(min)) = (cfg.mode, cfg.plan_min_hand_m) {
-                if !geo.hand_m.is_some_and(|h| h >= min) {
-                    let h = geo.hand_m.map_or("unknown".into(), |h| format!("{h:.1} m"));
-                    return Some(format!("height above river {h} < plan_min_hand_m {min} m"));
-                }
-            }
-            if let Some(min) = cfg.min_station_capacity {
-                let cap = s.base + s.q * s.max_modules as f64;
-                if cap < min && !pre.contains_key(s.id.as_str()) {
-                    return Some(format!("capacity {cap:.0} < min_station_capacity {min:.0}"));
-                }
-            }
-            None
-        })
+        .map(|(s, geo)| sites::rule_out(s, geo, cfg, pre.contains_key(s.id.as_str()), cfg.mode == Mode::Plan))
         .collect();
-    let eligible: Vec<bool> = ineligible
-        .iter()
-        .zip(&site_status)
-        .map(|(why, st)| why.is_none() && cfg.usable_statuses.contains(&st.status))
-        .collect();
+    // Fallback sites: ruled out only by min_station_capacity (respond, not in the
+    // spec). They serve only districts the regular sites cannot.
+    let mut small: Vec<bool> = if cfg.fallback() && cfg.fallback_small_sites {
+        let no_min = config::Config { min_station_capacity: None, ..cfg.clone() };
+        site_list
+            .iter()
+            .zip(&site_geo)
+            .zip(&ineligible)
+            .map(|((s, geo), why)| why.is_some() && sites::rule_out(s, geo, &no_min, false, false).is_none())
+            .collect()
+    } else {
+        vec![false; site_list.len()]
+    };
+    // Predicted flood: A_j = 1 only with a street route to the domain edge that
+    // avoids red, orange, unknown and water (x_j ≤ A_j).
+    let mut exclusions = None;
+    if let (true, Some(p)) = (predicted, prediction) {
+        use crate::predict::model::Zone;
+        let blocked = |i: usize| city.reference_water[i] || p.zones[i] != Zone::Candidate;
+        let reach = network::hazard_free_access(&city.net, &edges, g, city.bbox, ACCESS_EDGE_M, cfg.edge_sample_m, blocked);
+        let mut c = PredictionExclusions::default();
+        for (j, geo) in site_geo.iter().enumerate() {
+            let any = |z: Zone| geo.omega.iter().any(|&i| p.zones[i] == z);
+            let (v4, hand, unknown) = (any(Zone::HighRisk), any(Zone::PotentialFlood), any(Zone::Unknown));
+            let water = geo.omega.iter().any(|&i| city.reference_water[i]);
+            let access = city.net.near(site_list[j].xy, cfg.snap_m).iter().any(|&(nd, _)| reach[nd as usize]);
+            c.v4 += v4 as usize;
+            c.hand_only += (hand && !v4) as usize;
+            c.unknown += unknown as usize;
+            c.permanent_water += water as usize;
+            let hazard = v4 || hand || unknown || water;
+            c.access += (!access && !hazard) as usize;
+            c.any += (hazard || !access) as usize;
+            if !access && (ineligible[j].is_none() || small[j]) && !hazard {
+                ineligible[j] = Some("no hazard-free street route to the edge of the modelled area (access unverified)".into());
+                small[j] = false;
+            }
+        }
+        c.candidates = site_list.len();
+        exclusions = Some(c);
+    }
+    let usable = |j: usize| cfg.usable_statuses.contains(&site_status[j].status);
+    // Regular sites, and the fallback sites that pass every other check.
+    let regular: Vec<bool> = (0..site_list.len()).map(|j| ineligible[j].is_none() && usable(j)).collect();
+    let fallback_site: Vec<bool> = (0..site_list.len()).map(|j| small[j] && usable(j)).collect();
+    let eligible: Vec<bool> = regular.iter().zip(&fallback_site).map(|(&r, &f)| r || f).collect();
     for (s, st) in site_list.iter().zip(&site_status) {
         if st.conflict {
             warnings.add(
@@ -455,22 +609,60 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
             warnings.add("UNKNOWN_PREINSTALLED_SITE", format!("preinstalled site {} is not a known candidate", p.site));
         }
     }
-    if !eligible.iter().any(|&e| e) {
+    if !regular.iter().any(|&e| e) {
         warnings.add("NO_ELIGIBLE_SITE", "no candidate site is eligible");
     }
     let pre_modules: Vec<Option<u32>> = site_list.iter().map(|s| pre.get(s.id.as_str()).copied()).collect();
     let site_snap: Vec<Option<Snap>> = site_list
         .iter()
         .zip(&eligible)
-        .map(|(s, &e)| if e { snap(s.xy, g.cell_of(s.xy).map_or(u32::MAX, |i| city.land[i])) } else { None })
+        .map(|(s, &e)| {
+            let big = |n: u32| net_comp_size[n as usize] >= SNAP_MIN_COMPONENT;
+            if e { snap(s.xy, g.cell_of(s.xy).map_or(u32::MAX, |i| city.land[i]), &big) } else { None }
+        })
         .collect();
+    // Districts: prefer a node from which some eligible site can be reached at all.
+    let site_comps: std::collections::HashSet<u32> = site_snap.iter().flatten().map(|s| net_comp[s.node as usize]).collect();
+    let district_snap: Vec<Option<Snap>> =
+        districts.iter().map(|d| snap(d.xy, d.comp, &|n| site_comps.contains(&net_comp[n as usize]))).collect();
     let unsnapped = site_snap.iter().zip(&eligible).filter(|(s, e)| **e && s.is_none()).count();
     if unsnapped > 0 {
         warnings.add("SITES_OFF_NETWORK", format!("{unsnapped} eligible sites have no walkable node within {} m", cfg.snap_m));
     }
 
     // ---------- D: accessibility ----------
-    let mut access = network::accessibility(&city.net, &edges, &district_snap, &site_snap, cfg.t_max_s);
+    let mut access = network::accessibility(&city.net, &edges, &district_snap, &site_snap, cfg.reach_s());
+    // Fallback pairs (walk beyond T_max, or to a fallback site) only for districts
+    // that a flow over the regular pairs leaves short, with every regular site at
+    // the most modules it could get. The MILP then uses them only as far as needed.
+    let is_fallback = |a: &network::Access| a.t > cfg.t_max_s || fallback_site[a.j];
+    if access.iter().any(is_fallback) {
+        let demand: Vec<i64> = districts.iter().map(|d| d.demand as i64).collect();
+        let reg: Vec<(usize, usize, u32)> = access.iter().filter(|a| !is_fallback(a)).map(|a| (a.i, a.j, a.t)).collect();
+        let capacity: Vec<i64> = site_list
+            .iter()
+            .enumerate()
+            .map(|(j, s)| {
+                let pre = pre_modules[j].unwrap_or(0);
+                let m = s.max_modules.min(cfg.modules_available.map_or(u32::MAX, |a| a + pre)).max(pre);
+                if regular[j] { (s.base + s.q * m as f64) as i64 } else { 0 }
+            })
+            .collect();
+        let f = flow::assign(&flow::FlowInput {
+            demand: &demand,
+            capacity: &capacity,
+            reserve_free: None,
+            pairs: &reg,
+            t0: cfg.t0_s,
+            reserve_before_late: true,
+            fallback: None,
+        });
+        let mut short = demand;
+        for (&(i, ..), x) in reg.iter().zip(&f.flow) {
+            short[i] -= x;
+        }
+        access.retain(|a| !is_fallback(a) || short[a.i] > 0);
+    }
     if let Some(k) = cfg.max_sites_per_district {
         // Keep the k fastest pairs plus every pair an exact flow over all pairs uses.
         // Capacity is tight in dense areas and people must spread to sites further
@@ -478,6 +670,7 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         // only (modules may be scarce) and every module installed.
         let demand: Vec<i64> = districts.iter().map(|d| d.demand as i64).collect();
         let all: Vec<(usize, usize, u32)> = access.iter().map(|a| (a.i, a.j, a.t)).collect();
+        let fb: Vec<bool> = access.iter().map(is_fallback).collect();
         let mut used = vec![false; all.len()];
         // The two flows are independent: run them side by side (the push recurses,
         // hence the stack size of the evacuation thread).
@@ -493,7 +686,7 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
                             if eligible[j] { (s.base + s.q * m as f64) as i64 } else { 0 }
                         })
                         .collect();
-                    let (demand, all) = (&demand, &all);
+                    let (demand, all, fb) = (&demand, &all, &fb);
                     std::thread::Builder::new()
                         .stack_size(256 << 20)
                         .spawn_scoped(sc, move || {
@@ -504,6 +697,7 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
                                 pairs: all,
                                 t0: cfg.t0_s,
                                 reserve_before_late: true,
+                                fallback: Some(fb),
                             })
                         })
                         .expect("spawn flow thread")
@@ -557,7 +751,10 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
     let prob_districts: Vec<usize> = (0..districts.len()).filter(|&i| districts[i].demand - fixed_by_district[i] > 0.0).collect();
     let pidx: HashMap<usize, usize> = prob_districts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     let pairs: Vec<(milp::Pair, u8)> =
-        access.iter().filter_map(|a| pidx.get(&a.i).map(|&k| (milp::Pair { i: k, j: a.j, t: a.t }, a.flags))).collect();
+        access
+            .iter()
+            .filter_map(|a| pidx.get(&a.i).map(|&k| (milp::Pair { i: k, j: a.j, t: a.t, fallback: is_fallback(a) }, a.flags)))
+            .collect();
     let salvage: u32 = if cfg.salvage_lost_modules {
         (0..site_list.len()).filter(|&j| !eligible[j]).filter_map(|j| pre_modules[j]).sum()
     } else {
@@ -579,6 +776,12 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
                 group: site_geo[j].group,
                 pre_modules: pre_modules[j],
                 fixed_load: fixed_by_site[j],
+                min_modules: match cfg.min_station_capacity {
+                    Some(c) if pre_modules[j].is_none() && !fallback_site[j] && c > s.base && s.q > 0.0 => {
+                        (((c - s.base) / s.q).ceil() as u32).min(s.max_modules)
+                    }
+                    _ => 0,
+                },
             })
             .collect(),
         pairs: pairs.iter().map(|p| p.0).collect(),
@@ -587,7 +790,10 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         redundancy: (cfg.mode == Mode::Plan || cfg.redundancy_in_respond).then_some((cfg.redundancy_groups, cfg.kappa)),
         modules_available: cfg.modules_available.map(|m| m + salvage),
         max_new_stations: cfg.max_new_stations,
-        order: cfg.order(),
+        order: {
+            let any_fallback = pairs.iter().any(|p| p.0.fallback);
+            cfg.order().into_iter().filter(|&o| o != Objective::Fallback || any_fallback).collect()
+        },
         targets: None,
         time_limit_s: cfg.timeout_s,
     };
@@ -604,7 +810,12 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         let r = milp::solve(&rf);
         if r.status == milp::Status::Infeasible || r.solution.is_none() {
             warnings.add("TARGETS_INFEASIBLE", "resource-first targets cannot be met; returning the service-first solution");
-            problem.order = config::Config { variant: Variant::ServiceFirst, ..cfg.clone() }.order();
+            let any_fallback = problem.pairs.iter().any(|p| p.fallback);
+            problem.order = config::Config { variant: Variant::ServiceFirst, ..cfg.clone() }
+                .order()
+                .into_iter()
+                .filter(|&o| o != Objective::Fallback || any_fallback)
+                .collect();
             milp::solve(&problem)
         } else {
             problem = rf;
@@ -624,7 +835,7 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
     let flow_res = milp_res.solution.as_ref().map(|sol| flow::assign_for(&problem, sol));
     if let (Some(f), milp::Status::Optimal) = (&flow_res, milp_res.status) {
         let value = |o: Objective| milp_res.stages.iter().find(|s| s.objective == o).and_then(|s| s.value);
-        for (o, fv) in [(Objective::Unserved, f.unserved), (Objective::Reserve, f.reserve), (Objective::Late, f.late), (Objective::Walk, f.walk)] {
+        for (o, fv) in [(Objective::Unserved, f.unserved), (Objective::Fallback, f.fallback), (Objective::Reserve, f.reserve), (Objective::Late, f.late), (Objective::Walk, f.walk)] {
             if let Some(mv) = value(o) {
                 // 0.5 as in the spec, plus what the 1e-6 relative locks of earlier
                 // stages let the continuous y shift (up to T_max per person for walk).
@@ -645,10 +856,13 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         flood_source,
         districts,
         district_snap,
+        site_snap,
+        edges,
         sites: site_list,
         site_geo,
         site_status,
         eligible,
+        fallback_site,
         ineligible,
         pre_modules,
         problem,
@@ -657,6 +871,7 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         fixed,
         milp: milp_res,
         flow: flow_res,
+        prediction: prediction.filter(|_| predicted).map(|p| (p, exclusions.unwrap_or_default())),
         edge_stats,
         warnings,
         seconds: start.elapsed().as_secs_f64(),

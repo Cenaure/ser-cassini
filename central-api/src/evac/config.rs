@@ -30,9 +30,15 @@ pub enum Variant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgePolicy {
-    #[default]
+    /// Spec default: bridges stay open; over FLOODED* they are flagged.
     AllowFlagged,
+    /// Bridges over FLOODED* are closed.
     Block,
+    /// Not in the spec, default: bridges over the river (`CityData::river`) or
+    /// FLOODED* are closed in both modes, so nobody is routed across the river
+    /// during a flood. Bridges over roads, rails and small brooks stay open.
+    #[default]
+    BlockWater,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -114,6 +120,10 @@ pub struct Config {
     /// Plan: sites need at least this height above the nearest channel (HAND, 10th
     /// percentile around the site), so stations stay out of the flood plain.
     pub plan_min_hand_m: Option<f64>,
+    /// Plan (not in the spec): only residents less than this high above the river
+    /// (HAND to reference water and channels ≥ 50 km²) need a place; None = all
+    /// residents, as in the spec. Keep it ≤ `plan_min_hand_m`.
+    pub plan_demand_max_hand_m: Option<f64>,
     // Stage D/E
     pub district_cell_m: f64,
     pub snap_m: f64,
@@ -149,6 +159,11 @@ pub struct Config {
     /// are not candidates, so the plan uses a few large evacuation points instead
     /// of many small buildings. Pre-installed sites are always kept. None = no minimum.
     pub min_station_capacity: Option<f64>,
+    /// Respond (not in the spec): districts the regular rules (T_max, minimum
+    /// station capacity) cannot fully serve may walk up to this long. None = off.
+    pub fallback_t_max_s: Option<u32>,
+    /// Respond: those districts may also use sites below `min_station_capacity`.
+    pub fallback_small_sites: bool,
 }
 
 impl Default for Config {
@@ -181,6 +196,7 @@ impl Default for Config {
             channel_area_km2: 1.0,
             hand_bands_m: vec![2.0, 5.0, 10.0],
             plan_min_hand_m: Some(5.0),
+            plan_demand_max_hand_m: Some(5.0),
             district_cell_m: 200.0,
             snap_m: 250.0,
             need_share: 1.0,
@@ -189,7 +205,7 @@ impl Default for Config {
             edge_sample_m: 10.0,
             wading_depth_m: 0.0,
             tunnel_buffer_m: 50.0,
-            bridge: BridgePolicy::AllowFlagged,
+            bridge: BridgePolicy::BlockWater,
             unknown_edges: UnknownPolicy::Penalize,
             unknown_penalty: 1.5,
             at_risk_penalty: 0.0,
@@ -205,6 +221,8 @@ impl Default for Config {
             max_sites_per_district: Some(12),
             assume_osm_sites_suitable: true,
             min_station_capacity: Some(1000.0),
+            fallback_t_max_s: Some(3600),
+            fallback_small_sites: true,
         }
     }
 }
@@ -212,6 +230,19 @@ impl Default for Config {
 impl Config {
     pub fn rho(&self) -> f64 {
         self.rho.unwrap_or(if self.mode == Mode::Plan { 0.8 } else { 1.0 })
+    }
+
+    /// True when respond runs may use fallback pairs (long walks, small sites).
+    pub fn fallback(&self) -> bool {
+        self.mode == Mode::Respond && (self.fallback_t_max_s.is_some() || self.fallback_small_sites)
+    }
+
+    /// Longest walk a pair may have: T_max, or the fallback limit in respond.
+    pub fn reach_s(&self) -> u32 {
+        match (self.mode, self.fallback_t_max_s) {
+            (Mode::Respond, Some(t)) => t.max(self.t_max_s),
+            _ => self.t_max_s,
+        }
     }
 
     pub fn order(&self) -> Vec<Objective> {
@@ -230,7 +261,8 @@ impl Config {
                 o
             }
             (_, Mode::Respond) => {
-                let mut o = vec![Unserved, Late];
+                // Fallback (long walks, small sites) only where nothing else serves.
+                let mut o = vec![Unserved, Fallback, Late];
                 if self.redundancy_in_respond {
                     o.push(Redundancy);
                 }
@@ -252,6 +284,11 @@ impl Config {
         }
         if self.t_max_s > 4 * 3600 {
             bail!("t_max_s above 4 h is not a walking evacuation");
+        }
+        if let Some(t) = self.fallback_t_max_s {
+            if t < self.t_max_s || t > 4 * 3600 {
+                bail!("need t_max_s ≤ fallback_t_max_s ≤ 4 h");
+            }
         }
         pos("walk_speed_mps", self.walk_speed_mps)?;
         if self.walk_speed_mps > 3.0 {
@@ -320,6 +357,9 @@ impl Config {
                 bail!("reserve in respond needs rho < 1");
             }
         }
+        if let Some(h) = self.plan_demand_max_hand_m {
+            nonneg("plan_demand_max_hand_m", h)?;
+        }
         if let Some(h) = self.plan_min_hand_m {
             nonneg("plan_min_hand_m", h)?;
         }
@@ -350,6 +390,10 @@ pub struct FloodInput {
     /// above the river (HAND to reference water) counts as FLOODED. Labelled
     /// SYNTHETIC_FLOOD in the output; for demos and testing only.
     pub synthetic_rise_m: Option<f64>,
+    /// Predicted flood from river gauges (DETECTOR V4/V5): the V5 envelope is the
+    /// exclusion mask (red V4 → FLOODED, orange HAND-only → AT_RISK, gray → UNKNOWN).
+    /// See POST /api/prediction; its `replay_request` goes here.
+    pub prediction: Option<crate::predict::Request>,
 }
 
 /// A district from a population table (replaces the hard-coded estimate).
@@ -428,6 +472,13 @@ impl Request {
             }
         }
         if let Some(f) = &self.flood {
+            let sources = [f.extent.is_some(), f.synthetic_rise_m.is_some(), f.prediction.is_some()];
+            if sources.iter().filter(|&&s| s).count() > 1 {
+                bail!("flood: give one of extent, synthetic_rise_m or prediction");
+            }
+            if let Some(p) = &f.prediction {
+                p.validate()?;
+            }
             if let Some(r) = f.synthetic_rise_m {
                 if !(0.0..=30.0).contains(&r) {
                     bail!("flood.synthetic_rise_m must be 0–30 m");

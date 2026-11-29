@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Objective {
     Unserved,
+    /// People on fallback pairs (walk beyond T_max or to a site below the minimum
+    /// station capacity; not in the spec).
+    Fallback,
     Reserve,
     Late,
     Redundancy,
@@ -43,6 +46,9 @@ pub struct Site {
     pub pre_modules: Option<u32>,
     /// People already placed here by an earlier run (subtracted from capacity).
     pub fixed_load: f64,
+    /// Modules an open site needs to reach the minimum station capacity
+    /// (not in the spec; 0 = none). Pre-installed sites keep m⁰_j instead.
+    pub min_modules: u32,
 }
 
 impl Site {
@@ -57,6 +63,8 @@ pub struct Pair {
     pub j: usize,
     /// T_ij, seconds.
     pub t: u32,
+    /// Fallback pair: only for districts the regular pairs cannot serve.
+    pub fallback: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -196,11 +204,12 @@ fn build(p: &Problem) -> (RowProblem, Vars) {
     }
 
     for (j, s) in p.sites.iter().enumerate() {
-        // C2: m_j ≤ M_j x_j; m_j ≥ x_j when B_j = 0.
+        // C2: m_j ≤ M_j x_j; m_j ≥ x_j when B_j = 0 (≥ min_modules · x_j if larger).
         let mmax = s.max_modules.max(s.pre_modules.unwrap_or(0)) as f64;
         pb.add_row(..=0.0, [(vars.m[j], 1.0), (vars.x[j], -mmax)]);
-        if s.base <= 0.0 {
-            pb.add_row(0.0.., [(vars.m[j], 1.0), (vars.x[j], -1.0)]);
+        let mmin = s.min_modules.max((s.base <= 0.0) as u32) as f64;
+        if mmin > 0.0 {
+            pb.add_row(0.0.., [(vars.m[j], 1.0), (vars.x[j], -mmin)]);
         }
         // C5: Q_j + fixed ≤ C_j.
         let q: Vec<(Col, f64)> = by_site[j].iter().map(|&k| (vars.y[k], 1.0)).collect();
@@ -327,6 +336,9 @@ fn terms(p: &Problem, vars: &Vars, o: Objective) -> Vec<(Col, f64)> {
     match o {
         Objective::Unserved => vars.u.iter().map(|&c| (c, 1.0)).collect(),
         Objective::Reserve => vars.v.iter().flatten().map(|&c| (c, 1.0)).collect(),
+        Objective::Fallback => {
+            p.pairs.iter().zip(&vars.y).filter(|(pr, _)| pr.fallback).map(|(_, &c)| (c, 1.0)).collect()
+        }
         Objective::Late => {
             p.pairs.iter().zip(&vars.y).filter(|(pr, _)| pr.t > p.t0).map(|(_, &c)| (c, 1.0)).collect()
         }
@@ -487,10 +499,11 @@ pub mod tests {
             group: Some(g),
             pre_modules: None,
             fixed_load: 0.0,
+            min_modules: 0,
         };
         let pairs = [(0, 0, 300), (0, 1, 720), (0, 2, 1080), (1, 0, 850), (1, 1, 240), (2, 1, 480), (2, 2, 180)]
             .into_iter()
-            .map(|(i, j, t)| Pair { i, j, t })
+            .map(|(i, j, t)| Pair { i, j, t, fallback: false })
             .collect();
         use Objective::*;
         Problem {
@@ -571,6 +584,17 @@ pub mod tests {
         );
     }
 
+    #[test]
+    fn open_site_gets_min_modules() {
+        let mut p = base_problem(true);
+        p.modules_available = Some(6);
+        p.sites[2].min_modules = 5;
+        let r = solve(&p);
+        let sol = r.solution.as_ref().unwrap();
+        assert!(!sol.x[2] || sol.m[2] >= 5, "site 3 open with {} modules", sol.m[2]);
+        assert!(sol.m.iter().sum::<u32>() <= 6);
+    }
+
     fn respond_from_t1(modules: u32) -> Problem {
         let mut p = base_problem(false);
         p.redundancy = None;
@@ -605,9 +629,9 @@ pub mod tests {
     #[test]
     fn t5_respond_new_site() {
         let mut p = respond_from_t1(10);
-        p.sites.push(Site { base: 0.0, q: 100.0, max_modules: 5, eligible: true, group: Some(2), pre_modules: None, fixed_load: 0.0 });
-        p.pairs.push(Pair { i: 1, j: 3, t: 600 });
-        p.pairs.push(Pair { i: 0, j: 3, t: 1500 });
+        p.sites.push(Site { base: 0.0, q: 100.0, max_modules: 5, eligible: true, group: Some(2), pre_modules: None, fixed_load: 0.0, min_modules: 0 });
+        p.pairs.push(Pair { i: 1, j: 3, t: 600, fallback: false });
+        p.pairs.push(Pair { i: 0, j: 3, t: 1500, fallback: false });
         check(
             &p,
             &[(Unserved, 0.0), (Late, 200.0), (NewStations, 1.0), (NewModules, 5.0), (Walk, 915_000.0)],

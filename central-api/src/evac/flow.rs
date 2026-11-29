@@ -3,7 +3,7 @@
 //!
 //! The spec folds the tiers {reserve, late} and walking time into one i64 cost
 //! with big-M weights and falls back to sequential LPs on overflow. Here the cost
-//! is the vector (tier₁, tier₂, walk) compared lexicographically: an ordered
+//! is the vector (fallback, tier₁, tier₂, walk) compared lexicographically: an ordered
 //! group, so shortest paths with potentials work unchanged, the optimum is the
 //! same as with exact weights, and no weight can overflow.
 
@@ -11,15 +11,15 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 
 use super::milp::{Objective, Problem, Solution};
 
-type Cost = [i64; 3];
-const ZERO: Cost = [0; 3];
-const INF: Cost = [i64::MAX; 3];
+type Cost = [i64; 4];
+const ZERO: Cost = [0; 4];
+const INF: Cost = [i64::MAX; 4];
 
 fn add(a: Cost, b: Cost) -> Cost {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
 }
 fn sub(a: Cost, b: Cost) -> Cost {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
 }
 
 struct Arc {
@@ -171,6 +171,8 @@ pub struct FlowInput<'a> {
     pub t0: u32,
     /// Priority of the reserve tier relative to late (true = reserve first).
     pub reserve_before_late: bool,
+    /// Fallback pairs (same order as `pairs`), avoided before every other tier.
+    pub fallback: Option<&'a [bool]>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +180,8 @@ pub struct FlowResult {
     /// People per pair, same order as `pairs`.
     pub flow: Vec<i64>,
     pub unserved: i64,
+    /// People on fallback pairs.
+    pub fallback: i64,
     pub reserve: i64,
     pub late: i64,
     pub walk: i64,
@@ -187,16 +191,18 @@ pub fn assign(inp: &FlowInput) -> FlowResult {
     let (ni, nj) = (inp.demand.len(), inp.capacity.len());
     let (s, t) = (ni + nj, ni + nj + 1);
     let mut net = Net::new(ni + nj + 2);
-    let tier = |reserve: i64, late: i64| if inp.reserve_before_late { [reserve, late, 0] } else { [late, reserve, 0] };
+    let tier = |reserve: i64, late: i64| if inp.reserve_before_late { [0, reserve, late, 0] } else { [0, late, reserve, 0] };
     for (i, &d) in inp.demand.iter().enumerate() {
         net.add(s, i, d.max(0), ZERO);
     }
     let pair_arcs: Vec<usize> = inp
         .pairs
         .iter()
-        .map(|&(i, j, tt)| {
+        .enumerate()
+        .map(|(k, &(i, j, tt))| {
             let mut c = tier(0, (tt > inp.t0) as i64);
-            c[2] = tt as i64;
+            c[0] = inp.fallback.is_some_and(|f| f[k]) as i64;
+            c[3] = tt as i64;
             net.add(i, ni + j, inp.demand[i].max(0), c)
         })
         .collect();
@@ -222,6 +228,7 @@ pub fn assign(inp: &FlowInput) -> FlowResult {
     let walk = inp.pairs.iter().zip(&flow).map(|(p, f)| p.2 as i64 * f).sum();
     FlowResult {
         unserved: inp.demand.iter().map(|d| d.max(&0)).sum::<i64>() - served,
+        fallback: inp.fallback.map_or(0, |f| f.iter().zip(&flow).filter(|p| *p.0).map(|p| p.1).sum()),
         reserve: reserve_arcs.iter().map(|&k| net.flow(k)).sum(),
         late,
         walk,
@@ -246,6 +253,7 @@ pub fn assign_for(p: &Problem, sol: &Solution) -> FlowResult {
         cap.iter().zip(&p.sites).map(|(c, s)| ((p.rho * c).floor() - s.fixed_load).max(0.0) as i64).collect()
     });
     let pairs: Vec<(usize, usize, u32)> = p.pairs.iter().map(|pr| (pr.i, pr.j, pr.t)).collect();
+    let fallback: Vec<bool> = p.pairs.iter().map(|pr| pr.fallback).collect();
     assign(&FlowInput {
         demand: &demand,
         capacity: &capacity,
@@ -256,6 +264,7 @@ pub fn assign_for(p: &Problem, sol: &Solution) -> FlowResult {
             (Some(r), Some(l)) => r < l,
             _ => true,
         },
+        fallback: fallback.iter().any(|&f| f).then_some(&fallback[..]),
     })
 }
 
@@ -272,6 +281,7 @@ mod tests {
             pairs: &[(0, 0, 100), (0, 1, 500), (1, 0, 50), (1, 1, 2000)],
             t0: 900,
             reserve_before_late: true,
+            fallback: None,
         });
         assert_eq!(r.unserved, 0);
         assert_eq!(r.late, 0);
@@ -280,9 +290,26 @@ mod tests {
         assert_eq!(r.walk, 3 * 100 + 7 * 500 + 5 * 50);
     }
 
+    /// A fallback pair is used only for people no regular pair can take, even when
+    /// it is shorter.
+    #[test]
+    fn fallback_only_for_the_rest() {
+        let r = assign(&FlowInput {
+            demand: &[10],
+            capacity: &[6, 100],
+            reserve_free: None,
+            pairs: &[(0, 0, 100), (0, 1, 50)],
+            t0: 900,
+            reserve_before_late: true,
+            fallback: Some(&[false, true]),
+        });
+        assert_eq!((r.unserved, r.fallback), (0, 4));
+        assert_eq!(r.flow, vec![6, 4]);
+    }
+
     #[test]
     fn empty() {
-        let r = assign(&FlowInput { demand: &[], capacity: &[], reserve_free: None, pairs: &[], t0: 900, reserve_before_late: true });
+        let r = assign(&FlowInput { demand: &[], capacity: &[], reserve_free: None, pairs: &[], t0: 900, reserve_before_late: true, fallback: None });
         assert_eq!(r.unserved, 0);
     }
 }

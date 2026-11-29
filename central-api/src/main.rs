@@ -1,9 +1,11 @@
 mod cdse;
 mod cities;
 mod evac;
+mod gauges;
 mod layers;
 mod maps;
 mod osm;
+mod predict;
 mod reliefgrid;
 mod server;
 mod vector;
@@ -77,6 +79,133 @@ enum Cmd {
         #[arg(long, default_value = "evac_out")]
         out: PathBuf,
     },
+    /// River flood prediction (DETECTOR V4/V5) from gauge water levels
+    Predict {
+        #[command(flatten)]
+        aoi: AoiArgs,
+        #[command(flatten)]
+        p: PredictArgs,
+        /// Check inputs, gauges and stages without running the model
+        #[arg(long)]
+        dry_run: bool,
+        /// Output directory: manifest.json, zones.png, v5_risk.tif, risk_zones.tif, …
+        #[arg(long, default_value = "predict_out")]
+        out: PathBuf,
+    },
+    /// Compare a prediction with an observed flood (evaluation only)
+    Validate {
+        #[command(flatten)]
+        aoi: AoiArgs,
+        #[command(flatten)]
+        p: PredictArgs,
+        /// Observed flood polygons (GeoJSON, EPSG:4326)
+        #[arg(long)]
+        observed: PathBuf,
+        /// Area the observation mapped (GeoJSON); default the whole grid
+        #[arg(long)]
+        observed_aoi: Option<PathBuf>,
+        /// Independent permanent water removed from both masks (GeoJSON); default Sentinel-1 reference water
+        #[arg(long)]
+        permanent_water: Option<PathBuf>,
+        /// Evaluation ROI min_lon,min_lat,max_lon,max_lat
+        #[arg(long, value_delimiter = ',', num_args = 4)]
+        roi: Option<Vec<f64>>,
+        #[arg(long, default_value = "validate_out")]
+        out: PathBuf,
+    },
+}
+
+#[derive(Args)]
+struct PredictArgs {
+    /// Prediction request JSON (POST /api/prediction body); flags below override it
+    #[arg(long)]
+    request: Option<PathBuf>,
+    /// prescribed_stage | live | live_trend | external_forecast
+    #[arg(long)]
+    scenario: Option<String>,
+    /// Scenario stage for a gauge, STATION_ID=METRES above gauge zero (repeatable)
+    #[arg(long = "stage", value_parser = parse_stage)]
+    stages: Vec<(String, f64)>,
+    #[arg(long)]
+    horizon_min: Option<f64>,
+    /// What-if offset added to every gauge's stage, m
+    #[arg(long, allow_hyphen_values = true)]
+    what_if_m: Option<f64>,
+    /// Only the request's gauges (no live providers)
+    #[arg(long)]
+    offline: bool,
+    #[arg(long)]
+    strict: bool,
+}
+
+fn parse_stage(s: &str) -> Result<(String, f64), String> {
+    let (id, v) = s.rsplit_once('=').ok_or("expected STATION_ID=METRES")?;
+    Ok((id.to_string(), v.parse().map_err(|e| format!("{e}"))?))
+}
+
+impl PredictArgs {
+    fn request(self) -> Result<predict::Request> {
+        let mut r = match &self.request {
+            Some(p) => predict::read_request(p)?,
+            None => Default::default(),
+        };
+        if let Some(s) = self.scenario {
+            r.scenario.kind = serde_json::from_value(serde_json::json!(s)).context("--scenario")?;
+        }
+        if let Some(h) = self.horizon_min {
+            r.scenario.horizon_min = h;
+        }
+        if let Some(w) = self.what_if_m {
+            r.scenario.what_if_rise_m = w;
+        }
+        r.stages.extend(self.stages);
+        if self.offline {
+            r.gauge_source = predict::GaugeSource::Request;
+        }
+        r.strict |= self.strict;
+        r.validate()?;
+        Ok(r)
+    }
+}
+
+/// Layers the detector (and so the predictor) needs; each built once.
+fn ensure_layers(cfg: &layers::Config, rivers: bool) -> Result<()> {
+    let steps: [(&str, fn(&layers::Config) -> Result<()>); 6] = [
+        ("terrain_dem.png", layers::fetch_terrain),
+        ("water.png", layers::fetch_water),
+        ("buildings.json", layers::fetch_buildings),
+        ("walk_ways.json", layers::fetch_walk_network),
+        ("sites_osm.json", layers::fetch_sites),
+        (predict::RIVERS_FILE, layers::fetch_rivers),
+    ];
+    for (file, f) in steps {
+        if (rivers || file != predict::RIVERS_FILE) && !cfg.path(file).exists() {
+            println!("building {file}");
+            f(cfg)?;
+        }
+    }
+    Ok(())
+}
+
+/// Gauges resolved and the model run, with a printed gauge table.
+fn run_prediction(base: &predict::Base, req: &predict::Request) -> Result<(predict::Prediction, Vec<gauges::Gauge>)> {
+    let (gs, notes) = predict::resolve_gauges(req, base.bbox);
+    for n in &notes {
+        eprintln!("gauges: {n}");
+    }
+    let p = predict::predict(base, req, &gs, &notes)?;
+    for s in &p.gauges {
+        println!(
+            "  {:<22} {:<12} stage {:>6} m  ({}){}{}",
+            s.name.clone().unwrap_or(s.station_id.clone()),
+            s.river.clone().unwrap_or_default(),
+            s.stage_m.map_or("—".into(), |v| format!("{v:.2}")),
+            s.method,
+            if s.usable { "" } else { "  NOT USED" },
+            if s.flags.is_empty() { String::new() } else { format!("  {}", s.flags.join("; ")) },
+        );
+    }
+    Ok((p, gs))
 }
 
 #[derive(Args)]
@@ -168,6 +297,8 @@ fn main() -> Result<()> {
                 layers::fetch_walk_network(&cfg)?;
                 println!("site candidates");
                 layers::fetch_sites(&cfg)?;
+                println!("rivers");
+                layers::fetch_rivers(&cfg)?;
                 if reliefgrid::url().is_some() {
                     println!("population (ReliefGrid)");
                     layers::fetch_population(&cfg)?;
@@ -204,20 +335,9 @@ fn main() -> Result<()> {
                 req.flood = Some(evac::config::FloodInput { synthetic_rise_m: Some(r), ..Default::default() });
             }
             req.validate()?;
+            let predicted = req.flood.as_ref().and_then(|f| f.prediction.clone());
             // Layers are built once; each step is skipped when its file exists.
-            let steps: [(&str, fn(&layers::Config) -> Result<()>); 5] = [
-                ("terrain_dem.png", layers::fetch_terrain),
-                ("water.png", layers::fetch_water),
-                ("buildings.json", layers::fetch_buildings),
-                ("walk_ways.json", layers::fetch_walk_network),
-                ("sites_osm.json", layers::fetch_sites),
-            ];
-            for (file, f) in steps {
-                if !cfg.path(file).exists() {
-                    println!("building {file}");
-                    f(&cfg)?;
-                }
-            }
+            ensure_layers(&cfg, predicted.is_some())?;
             if reliefgrid::url().is_some() && !cfg.path("population_ghsl.json").exists() {
                 println!("building population_ghsl.json");
                 if let Err(e) = layers::fetch_population(&cfg) {
@@ -225,10 +345,14 @@ fn main() -> Result<()> {
                 }
             }
             let data = evac::prepare(&cfg)?;
+            let prediction = match &predicted {
+                Some(pr) => Some(run_prediction(&predict::load_base(&cfg, &data)?, pr)?.0),
+                None => None,
+            };
             // The flow search recurses; give it a large stack.
             let result = std::thread::Builder::new()
                 .stack_size(256 << 20)
-                .spawn(move || evac::run(&data, &req))?
+                .spawn(move || evac::run_with(&data, &req, prediction.as_ref()))?
                 .join()
                 .map_err(|_| anyhow::anyhow!("evacuation worker panicked"))??;
             std::fs::create_dir_all(&out)?;
@@ -241,5 +365,110 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result.json["summary"])?);
             Ok(())
         }
+        Cmd::Predict { aoi, p, dry_run, out } => {
+            let cfg = aoi.config()?;
+            let req = p.request()?;
+            ensure_layers(&cfg, true)?;
+            let data = evac::prepare(&cfg)?;
+            let base = predict::load_base(&cfg, &data)?;
+            if dry_run {
+                let (gs, notes) = predict::resolve_gauges(&req, base.bbox);
+                println!("terrain: {} ({})", base.terrain.dataset, base.terrain.vertical_datum);
+                println!("rivers: {}", base.rivers.iter().map(|r| format!("{} {:.1} km", r.name.clone().unwrap_or("unnamed".into()), r.length_m() / 1000.0)).collect::<Vec<_>>().join(", "));
+                for n in notes.iter().chain(&base.notes) {
+                    println!("note: {n}");
+                }
+                let now = chrono::Utc::now();
+                for gg in &gs {
+                    let s = predict::stage::resolve(gg, &req.scenario, now);
+                    println!("  {} {:?}: stage {:?} m, usable {}, {:?}", s.station_id, s.name, s.stage_m, s.usable, s.flags);
+                }
+                return Ok(());
+            }
+            let (pr, gs) = run_prediction(&base, &req)?;
+            write_prediction(&out, &base, &pr, &predict::replay_request(&req, &pr, &gs))?;
+            println!("{}", serde_json::to_string_pretty(&pr.manifest["areas_km2"])?);
+            println!("→ {}", out.display());
+            Ok(())
+        }
+        Cmd::Validate { aoi, p, observed, observed_aoi, permanent_water, roi, out } => {
+            let cfg = aoi.config()?;
+            let req = p.request()?;
+            ensure_layers(&cfg, true)?;
+            let data = evac::prepare(&cfg)?;
+            let base = predict::load_base(&cfg, &data)?;
+            // Prediction first: the observation is read only afterwards, for scoring.
+            let (pr, gs) = run_prediction(&base, &req)?;
+            let g = &base.grid;
+            let read = |path: &PathBuf| -> Result<Vec<bool>> {
+                let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).with_context(|| format!("parse {}", path.display()))?;
+                let mut m = vec![false; g.len()];
+                evac::grid::rasterize(g, &evac::polygons(&v, g)?, &mut m);
+                Ok(m)
+            };
+            let obs = read(&observed)?;
+            let obs_aoi = match &observed_aoi {
+                Some(pth) => read(pth)?,
+                None => vec![true; g.len()],
+            };
+            let water = match &permanent_water {
+                Some(pth) => read(pth)?,
+                None => base.permanent_water.clone(),
+            };
+            let roi: Option<[f64; 4]> = roi.map(|v| v.try_into().map_err(|_| anyhow::anyhow!("--roi needs 4 numbers"))).transpose()?;
+            let region: Vec<bool> = (0..g.len())
+                .map(|i| {
+                    let [lon, lat] = g.to_lonlat(g.center(i));
+                    let in_roi = roi.is_none_or(|r| lon >= r[0] && lon <= r[2] && lat >= r[1] && lat <= r[3]);
+                    in_roi && obs_aoi[i] && pr.masks.valid[i] && pr.zones[i] != predict::model::Zone::Unknown
+                })
+                .collect();
+            let cell_m2 = g.cell * g.cell;
+            let m4 = predict::validate::metrics(&pr.masks.v4, &obs, &region, &water, cell_m2);
+            let m5 = predict::validate::metrics(&pr.masks.v5, &obs, &region, &water, cell_m2);
+            let report = serde_json::json!({
+                "evaluation": "land only: ROI ∩ observed AOI ∩ valid model coverage, independent permanent water removed from both",
+                "permanent_water": permanent_water.as_ref().map_or("Sentinel-1 reference water (cache)".to_string(), |p| p.display().to_string()),
+                "observed": observed.display().to_string(),
+                "roi": roi,
+                "v4": m4,
+                "v5": m5,
+                "warnings": ["Static peak-stage scenario vs. observation time: exploratory unless the gauge stage matches the acquisition time"],
+                "manifest": pr.manifest,
+            });
+            write_prediction(&out, &base, &pr, &predict::replay_request(&req, &pr, &gs))?;
+            std::fs::write(out.join("metrics.json"), serde_json::to_string_pretty(&report)?)?;
+            for (name, mask) in [("v4", &pr.masks.v4), ("v5", &pr.masks.v5)] {
+                std::fs::write(out.join(format!("overlap_{name}.png")), predict::export::overlap_png(g, base.bbox, base.png_size, mask, &obs, &region, &water))?;
+            }
+            println!("V4: {}", serde_json::to_string(&m4)?);
+            println!("V5: {}", serde_json::to_string(&m5)?);
+            println!("→ {}", out.display());
+            Ok(())
+        }
     }
+}
+
+fn write_prediction(out: &std::path::Path, base: &predict::Base, p: &predict::Prediction, replay: &predict::Request) -> Result<()> {
+    use predict::export;
+    std::fs::create_dir_all(out)?;
+    let g = &base.grid;
+    let mut manifest = p.manifest.clone();
+    manifest["gauges"] = serde_json::to_value(&p.gauges)?;
+    manifest["outputs"] = serde_json::json!({
+        "extent": "v5_risk.tif (band 1)", "exclusion_mask": "v5_risk.tif (band 3)", "risk_zones": "risk_zones.tif",
+        "risk_envelope": "v5_risk.tif (band 3)", "validity": "v5_risk.tif (band 5)", "overlay": "zones.png (bounds = grid bbox)",
+        "polygons": "zones.geojson", "stage_m": "stage_m.tif", "depth_proxy_m": "depth_proxy_m.tif", "terrain_correction_m": "terrain_correction_m.tif",
+    });
+    std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&manifest)?)?;
+    std::fs::write(out.join("replay_request.json"), serde_json::to_string_pretty(replay)?)?;
+    std::fs::write(out.join("zones.png"), export::zones_png(p, g, base.bbox, base.png_size))?;
+    std::fs::write(out.join("v5_risk.tif"), export::v5_tiff(p, g)?)?;
+    std::fs::write(out.join("risk_zones.tif"), export::zones_tiff(p, g)?)?;
+    std::fs::write(out.join("stage_m.tif"), export::f32_tiff(&p.stage_used, g, "scenario stage + margin, m")?)?;
+    std::fs::write(out.join("depth_proxy_m.tif"), export::f32_tiff(&p.masks.depth_m, g, "V4 depth proxy (scenario), m")?)?;
+    std::fs::write(out.join("terrain_correction_m.tif"), export::f32_tiff(&p.masks.correction_m, g, "V4 terrain lowering, m")?)?;
+    std::fs::write(out.join("zones.geojson"), export::zones_geojson(p, g, 4.0)?.to_string())?;
+    std::fs::write(out.join("context.geojson"), export::context_geojson(p).to_string())?;
+    Ok(())
 }

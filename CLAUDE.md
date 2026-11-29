@@ -26,10 +26,18 @@ A combined map for a central dashboard, with three layers:
 Used for: dashboard display → flood projection (water rising over the DEM from the
 current river) → evacuation sites on high ground outside the projected flood.
 
+Flood **prediction** (`src/predict/`) implements `../docs/DETECTOR_V4_V5_SPEC.md` (safety-first
+revision): live gauge water levels (ČHMÚ, PEGELONLINE) → stage profile along OSM rivers →
+V4 moderate (connected bathtub on corrected terrain) and HAND → **V5 = V4 ∪ HAND**, the default
+exclusion envelope → zones red (V4) / orange (HAND only) / green (candidate, not certified safe) /
+gray (unknown). Static and stage-conditioned: no discharge, arrival time or velocity; not validated.
+
 The evacuation-site detector (`src/evac/`) implements `../docs/DETECTOR_ALGORITHM_SPEC.md` (v2.1):
 flood state + depth → HAND risk groups → OSM walk graph + accessibility → demand →
 site eligibility → lexicographic siting MILP (HiGHS) → exact min-cost-flow assignment.
-Modes: `plan` (no flood map) and `respond` (flood map required).
+Modes: `plan` (no flood map) and `respond` (flood map required). The dashboard no longer offers
+`plan`: it shows the site catalogue (`GET /api/evacuation/sites`) and only draws routes for
+`respond` runs (flood projection). `plan` stays in the API/CLI (spec tests T1/T2).
 
 ## Commands
 
@@ -40,6 +48,10 @@ cargo run --release -- vectors          # rebuild contours/water polygons from c
 cargo run --release -- evacuate --city brno --mode plan --modules-available 200
 cargo run --release -- evacuate --mode respond --rise-m 3 --modules-available 50   # synthetic flood
 cargo run --release -- evacuate --request req.json --out evac_out   # full request (= POST body)
+cargo run --release -- predict --city prague --scenario live_trend --horizon-min 60   # live gauges
+cargo run --release -- predict --request scenarios/prague_2002.json --out pred_2002  # offline replay
+cargo run --release -- predict --dry-run                # check terrain, rivers, gauges, stages only
+cargo run --release -- validate --request … --observed obs.geojson [--observed-aoi …] [--permanent-water …] [--roi …]
 cargo run --release -- <cmd> --help     # --city, --bbox, --res, --days, --vv-db, --vh-db, --dir, …
 cargo test --release                    # spec acceptance tests (T1–T5, R1–R6, network, sites)
 docker compose up --build               # (repo root) central-api on :8080 + population-api on :8000
@@ -65,7 +77,11 @@ Every endpoint takes `?city=<slug|bbox>` (default: the AOI given on the command 
 | `GET /api/evacuation?city=&mode=plan\|respond&modules_available=&rise_m=&aoi=&district_cell_m=` | quick run, waits for the result |
 | `POST /api/evacuation?city=&wait=true` | full run; body = `evac::config::Request` (unknown keys → 400). Without `wait` → 202 `{id}`, poll `GET /api/evacuation/{id}` |
 | `GET /api/evacuation/{id}/{stations,assignments,districts,unavailable_sites}.geojson`, `…/flood_state.png` | map layers of a finished run (PNG bounds = city bbox) |
+| `GET /api/evacuation/sites?city=&aoi=&min_hand_m=&min_station_capacity=` | site catalogue: every candidate the site rules accept (no flood, no solve; `evac::catalogue`), with excluded counts. The dashboard's "Sites" view |
 | `GET /api/evacuation/schema` | defaults and example request bodies |
+| `GET /api/prediction/gauges?city=` | live gauges (ČHMÚ / PEGELONLINE): latest stage, trend, ČHMÚ forecast, flood levels. No model run, city need not be prepared |
+| `POST /api/prediction?city=` | V4/V5 prediction; body = `predict::Request` (scenario `live` \| `live_trend` \| `external_forecast` \| `prescribed_stage`, `stages`, `what_if_rise_m`, `gauges`, `river`, `strict`). Returns the manifest, per-gauge stages and `replay_request`. Kept in memory (last 20) |
+| `GET /api/prediction/{id}[/zones.png\|zones.geojson\|context.geojson\|v5_risk.tif\|risk_zones.tif\|stage_m.tif\|depth_proxy_m.tif\|terrain_correction_m.tif]` | a prediction's layers (PNG bounds = city bbox; GeoTIFFs on the UTM grid) |
 | `GET /api/meta` | bbox, size, sources, latest S1 scene, building count, layer list |
 | `GET /api/layers/buildings?bbox=minLon,minLat,maxLon,maxLat` | GeoJSON polygons (`kind`, `name`, `levels`, `height_m`, `ground_m`); max 60k → 413; 503 during first download |
 | `GET /api/layers/contours?interval=10` | GeoJSON lines (`elevation_m`, `major` = every 5th); any whole 1–200 m, built on first request |
@@ -98,6 +114,13 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
 - `../population-api/` (ReliefGrid): separate Python/FastAPI service, GHSL GHS-POP 2025 (100 m) per grid cell;
   downloads and caches GHSL tiles in `population-api/data/ghsl/`. `GET /api/population/cells`
   is the compact endpoint the Rust API uses; the other endpoints (grid/geojson/map) are for people
+- `src/gauges.rs`: ČHMÚ open data (`meta3.json`: WGS_ELE = gauge zero in Bpv, HA = mean stage,
+  SPA1–4 flood degrees; `data/<id>.json`: H every 10 min, H_F forecast) and PEGELONLINE (gauge zero
+  m NHN, MW, MHW/HHW, W). Cached 1 day (metadata) / 5 min (readings)
+- `src/predict/`: flood prediction. `profile` (OSM main stems, 20 m samples, median → isotonic →
+  Gaussian, multi-gauge offsets along chainage, k-d tree), `model` (connected flood, V4 correction,
+  HAND priority-flood drainage, zones), `stage` (prescribed / live / trend / forecast), `terrain`
+  (GEDTM30 GeoTIFF reader), `export` (PNG, GeoTIFF, GeoJSON), `validate` (TP/FP/FN, IoU, recall …)
 - `src/server.rs`: axum API, per-city state and evacuation jobs; `src/main.rs`: CLI;
   `src/cities.rs`: presets, custom bboxes, cache dirs
 - `src/evac/`: detector. `grid` (UTM working grid, stage A), `flood` (B), `hand` (C),
@@ -128,21 +151,35 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
 - `respond` refuses to run without `config.modules_available` (spec: required). It is the
   only brake on opening sites, since there are no costs.
 - The spec's 120 s budget covers the MILP stages only; preparation and the pruning flows
-  add to it. Central Prague box (14.39,50.06,14.45,50.10), plan, 50 modules, defaults:
-  62 stations, all stages proven optimal, ~16 s end to end. With the old site rules
-  (`plan_min_hand_m: null, min_station_capacity: null`) every building is a candidate:
-  ~540 stations and `new_stations` stops at the time limit (gap ~0.4%).
+  add to it. Whole Prague, plan, 100 modules, 200 m cells, defaults: 57k people to place,
+  82 stations, 41k placed, all stages proven optimal, ~31 s. With `max_new_stations: 40`:
+  40 stations place 40.4k, `FEASIBLE` after ~125 s.
+- Plan demand (not in the spec): `plan_demand_max_hand_m` (default 5 m) — only residents
+  less than that high above the river (`CityData::hand_flood_plain`: HAND to reference water
+  + channels ≥ 50 km²) need a place. Prague: 57k of 1.62M (< 7 m: 84k, < 10 m: 127k). HAND to
+  1 km² channels would give 251k (street drainage lines count), to S1 water only 19k (misses
+  Botič/Rokytka). `null` = every resident (spec; whole Prague then leaves ~1.24M unserved).
 - Site rules: `plan_min_hand_m` (default 5 m, plan only) drops sites whose HAND (10th
   percentile around the site, 1 km² channels, so streams count too) is lower;
   `min_station_capacity` (default 1000 people, both modes, pre-installed sites exempt)
-  drops sites whose building + all-modules capacity is smaller. In plan every resident
-  is demand, so with few large sites much of the demand ends up `unserved`; respond with
-  `synthetic_rise_m` counts only people in or near the flood.
+  drops sites whose building + all-modules capacity is smaller, and an open site must get
+  enough modules to reach it (`milp::Site::min_modules`, C2), so no 50-person tent stations.
+  Remaining unserved in Prague are outskirts (Zbraslav, Radotín, Klecany…) with no large
+  high building within T_max on their bank.
 - Speed: accessibility runs one Dijkstra per site on all cores; the two pruning flows run
   in parallel; the min-cost flow uses a CSR arc array and stops each Dijkstra at the sink
   (potentials identical, so flows are bit-identical to the plain version).
-- Routing is real (Dijkstra over the OSM walk graph, flood-updated), but `assignments`
-  GeoJSON draws a straight district → site line; the street path is not returned yet.
+- Routing is real (Dijkstra over the OSM walk graph, flood-updated). `assignments` GeoJSON
+  is the street route district → snap node → streets → site (`network::routes`, re-run per
+  open site in `output.rs`); straight only for a pair kept from an earlier run that is now
+  out of reach.
+- Bridges: default `bridge: "block_water"` (not in the spec, which has `allow_flagged`)
+  closes every bridge over the river, in both modes. "River" = S1 reference water plus DEM
+  channels draining ≥ 50 km² inside the grid, dilated 1 cell (`CityData::river`). The S1
+  mask alone misses the Vltava under bridges (bright decks; 2 of 48 central bridges hit),
+  the D8 flow lines don't. Prague: 213 bridge edges closed (all Vltava crossings, plus
+  Botič/Rokytka ones, incl. the high Nusle Bridge). Central box, plan, 10 modules, 100 m
+  cells: unserved 14.7k → 22.8k vs `allow_flagged`. `summary.network.bridges_closed`.
 - The OSM-only population estimate looked ~30% high for central Prague (281k in the
   14.39,50.06,14.45,50.10 box); `UNTAGGED_RESIDENTIAL_SHARE` is the main knob.
 - Synthetic floods (`synthetic_rise_m`) use HAND to reference water only
@@ -152,6 +189,45 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
   exact min-cost flow over all pairs (buildings-only and all-modules capacities).
   "k nearest" alone was badly wrong in dense areas (central Prague: 81k vs 4k unserved).
   `PAIRS_PRUNED` reports it; `null` disables it.
+
+### Prediction notes
+
+- One gauge on one river reproduces the legacy scripts exactly (single anchor, constant rise);
+  several gauges on a river interpolate the offset along chainage (generic mode, not in the
+  archived tests). HAND threshold = peakH[outlet] + 0.5 (= legacy `ref + rise + 0.5`).
+- Gauges snap to the OSM river with the same name (≤ 500 m); a gauge on a stream that is not
+  `waterway=river` in OSM is not used (`RIVER_NOT_FOUND`). Coverage K excludes cells nearer to an
+  ungauged river than to a gauged one, within 1000 m (Prague: Labe, Jizera in the NE corner).
+- Terrain: `gedtm30.tif` in the city cache (or `GEDTM30_PATH`), else the Copernicus DEM with
+  `TERRAIN_SUBSTITUTE`. Clip one with GDAL (COG, only the window is read):
+  `gdal_translate -projwin <w> <n> <e> <s> -co COMPRESS=DEFLATE /vsicurl/https://s3.opengeohub.org/global/dtm/v1.2/gedtm_rf_m_30m_s_20060101_20151231_go_epsg.4326.3855_v1.2.tif data/gedtm30.tif`.
+  The v1.2 COG is Float32 **metres** but tagged scale 0.1: `Base::build` checks units against the
+  Copernicus DEM and ignores a scale that would make them wrong (manifest note). Prague has a clip.
+- Vertical datums (Bpv, DHHN2016 vs EGM2008) are not converted: `VERTICAL_DATUM_UNVERIFIED`;
+  `strict: true` refuses to run (and refuses a non-GEDTM30 terrain).
+- Respond coverage (not in the spec): order Unserved → **Fallback** → Late → … Districts that a max-flow over
+  the regular pairs (T ≤ t_max, sites ≥ min_station_capacity, every site at its most modules) leaves short
+  also get fallback pairs: walks up to `fallback_t_max_s` (default 3600) and sites ruled out only by
+  `min_station_capacity` (`fallback_small_sites`, default true; flag `BELOW_MIN_CAPACITY`). Hazard rules are
+  never relaxed. Stage H puts fallback first in its cost vector. Every district with unserved people gets
+  `unserved_reason` (`NO_NETWORK` / `NO_SITE_IN_REACH` / `CAPACITY`), summed in `summary.unserved_by_reason`,
+  with `UNSERVED_*` warnings (capacity: lower bound on the extra modules needed).
+- Snapping: a site snaps to a node in a live network piece of ≥ 200 nodes, a district to a node whose
+  piece holds an eligible site (nearest live node otherwise). The nearest node was often a fragment cut off
+  by closed tunnels/bridges: Prague 2002, 400 modules, unserved 2.9k → 0.6k.
+- Evacuation with `flood.prediction` is **pre-event**: residents of red cells are walking demand (not rescue),
+  and streets in red stay open (flagged AT_RISK; tunnels near red and river bridges stay closed). Prague 2002
+  replay, whole city: 107.8k to move; 50 modules → 3.2k unserved (2.7k capacity), 400 modules → 0.6k
+  (Radotín/Lahovice at the ungauged Berounka: no safe site within 60 min), ~135 s.
+- Evacuation with `flood.prediction`: red → FLOODED (WSE = stage + 0.5, V4 depth proxy), orange →
+  AT_RISK, gray → UNKNOWN; sites touching orange or any unknown cell are unavailable regardless of
+  config; a site also needs a street route to the domain edge avoiding every zone but green
+  (`network::hazard_free_access`, A_j). `prediction.excluded_candidates` counts the causes.
+  The dashboard sends the prediction's `replay_request` (prescribed stages) so the run uses the map shown.
+- Prague 2002 replay (`scenarios/prague_2002.json`, Chuchle 7.82 m, GEDTM30 v1.2): V4 additional
+  5.4 km² in the legacy ROI (legacy 6.0 km² on an older GEDTM30 clip and native grid); Kampa and
+  Karlín church red, Old Town Square orange (V5 over-predicts there), Karlín theatre missed
+  (GEDTM30 v1.2 puts it at 200 m). Prediction ~3–6 s per request after the first (base build ~10 s).
 
 ## Data notes / gotchas
 
@@ -171,7 +247,8 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
 
 ## Next steps
 
-Census population → `districts`; GFM observed flood extent / exclusion mask / likelihood
+Prediction: vertical datum transformations (Bpv/DHHN → EGM2008), gauges on OSM streams, observed
+flood polygons for `validate` (Copernicus EMS), PEGELONLINE forecasts. Census population → `districts`; GFM observed flood extent / exclusion mask / likelihood
 → `flood`; surveyed site capacities → `sites`; production dashboard.
 
 ## CDSE access

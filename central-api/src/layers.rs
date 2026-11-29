@@ -10,6 +10,8 @@
 //!   walk_ways.json, osm_walk/     OSM walking network (evacuation routing)
 //!   sites_osm.json, osm_sites/    OSM evacuation-site candidates
 //!   population_ghsl.json          GHSL residents per 100 m cell (ReliefGrid)
+//!   rivers_osm.json, osm_rivers_raw.json   OSM river centerlines (flood prediction)
+//!   gedtm30.tif                   optional GEDTM30 terrain clip (placed by hand, see `predict::terrain`)
 //!   meta.json                     what was built, when, from which scenes
 
 use anyhow::{Context, Result};
@@ -204,6 +206,26 @@ pub fn fetch_sites(cfg: &Config) -> Result<()> {
         cfg,
         "sites",
         json!({ "source": "OpenStreetMap (ODbL) via Overpass: amenity/leisure/building tags", "count": sites.len(), "fetched": now() }),
+    )
+}
+
+/// Margin around the AOI for river centerlines (°): the flood model needs the
+/// reach just upstream and downstream of the city too.
+const RIVER_MARGIN_DEG: f64 = 0.05;
+
+/// OSM river centerlines for the flood prediction (`predict`).
+pub fn fetch_rivers(cfg: &Config) -> Result<()> {
+    fs::create_dir_all(&cfg.dir)?;
+    let [x0, y0, x1, y1] = cfg.bbox;
+    let m = RIVER_MARGIN_DEG;
+    let rivers = osm::rivers([x0 - m, y0 - m, x1 + m, y1 + m], &cfg.path("osm_rivers_raw.json"))?;
+    fs::write(cfg.path("rivers_osm.json"), serde_json::to_vec(&rivers)?)?;
+    println!("  wrote {} ({} river ways)", cfg.path("rivers_osm.json").display(), rivers.len());
+    update_meta(
+        cfg,
+        "rivers",
+        json!({ "source": "OpenStreetMap (ODbL) via Overpass: waterway=river", "ways": rivers.len(),
+                "margin_deg": m, "fetched": now() }),
     )
 }
 

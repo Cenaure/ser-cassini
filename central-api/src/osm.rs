@@ -404,6 +404,41 @@ pub fn site_candidates(bbox: [f64; 4], tile_dir: &Path) -> Result<Vec<OsmSite>> 
     Ok(out)
 }
 
+/// One OSM `waterway=river` way, drawn in flow direction (OSM convention).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct RiverWay {
+    pub id: i64,
+    pub name: Option<String>,
+    /// [lon, lat], upstream → downstream.
+    pub pts: Vec<[f64; 2]>,
+}
+
+/// River centerlines in `bbox` (one query: rivers are few). The raw response is
+/// cached in `raw`, so a refresh only re-parses.
+pub fn rivers(bbox: [f64; 4], raw: &Path) -> Result<Vec<RiverWay>> {
+    if !raw.exists() {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(240))
+            .user_agent("floodmaps/0.1 (Cassini hackathon)")
+            .build()?;
+        let q = format!("[out:json][timeout:180];way[\"waterway\"=\"river\"]({});out tags geom;", ob(bbox));
+        let bytes = query(&http, Mirrors::get(), 0, &q)?;
+        let part = raw.with_extension("json.part");
+        fs::write(&part, bytes)?;
+        fs::rename(&part, raw)?;
+    }
+    let elements = serde_json::from_slice::<OverpassResponse>(&fs::read(raw)?)
+        .with_context(|| format!("parse {}", raw.display()))?
+        .elements;
+    let mut out: Vec<RiverWay> = elements
+        .into_iter()
+        .filter(|el| el.geometry.len() >= 2 && el.geometry.iter().all(Option::is_some))
+        .map(|el| RiverWay { id: el.id, name: el.tags.get("name").cloned(), pts: ring_of(&el) })
+        .collect();
+    out.sort_unstable_by_key(|w| w.id);
+    Ok(out)
+}
+
 /// GeoJSON FeatureCollection for the buildings intersecting `bbox`, as a string.
 pub fn to_geojson<'a>(buildings: impl Iterator<Item = &'a Building>) -> String {
     let features: Vec<serde_json::Value> = buildings

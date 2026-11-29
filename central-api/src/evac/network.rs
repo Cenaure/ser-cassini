@@ -120,6 +120,35 @@ impl WalkNet {
     }
 }
 
+/// Connected component of every node over the open edges (label = a root node)
+/// and the size of each node's component.
+pub fn live_components(net: &WalkNet, edges: &[EdgeState]) -> (Vec<u32>, Vec<u32>) {
+    let n = net.xy.len();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(p: &mut [u32], mut a: u32) -> u32 {
+        while p[a as usize] != a {
+            p[a as usize] = p[p[a as usize] as usize];
+            a = p[a as usize];
+        }
+        a
+    }
+    for (e, st) in net.edges.iter().zip(edges) {
+        if st.open {
+            let (a, b) = (find(&mut parent, e.a), find(&mut parent, e.b));
+            if a != b {
+                parent[a as usize] = b;
+            }
+        }
+    }
+    let label: Vec<u32> = (0..n as u32).map(|a| find(&mut parent, a)).collect();
+    let mut size = vec![0u32; n];
+    for &l in &label {
+        size[l as usize] += 1;
+    }
+    let size = label.iter().map(|&l| size[l as usize]).collect();
+    (label, size)
+}
+
 fn bucket(p: [f64; 2], m: f64) -> (i64, i64) {
     ((p[0] / m).floor() as i64, (p[1] / m).floor() as i64)
 }
@@ -170,6 +199,8 @@ pub struct EdgeStats {
     pub edges: usize,
     pub removed: usize,
     pub bridges_over_flood: usize,
+    /// Bridges closed by `bridge: block_water`.
+    pub bridges_closed: usize,
     pub unverified: usize,
     pub at_risk: usize,
 }
@@ -178,6 +209,7 @@ pub fn update_edges(
     net: &WalkNet,
     g: &GridSpec,
     dem: &[f32],
+    river: &[bool],
     flood: Option<&FloodLayers>,
     cfg: &Config,
 ) -> (Vec<EdgeState>, EdgeStats) {
@@ -200,8 +232,16 @@ pub fn update_edges(
             let mut open = true;
             let mut flags = 0u8;
             let mut factor = 1.0;
-            if let Some(fl) = flood {
-                let cells: Vec<usize> = sample(&e.geom, cfg.edge_sample_m).into_iter().filter_map(|p| g.cell_of(p)).collect();
+            let cells = || -> Vec<usize> { sample(&e.geom, cfg.edge_sample_m).into_iter().filter_map(|p| g.cell_of(p)).collect() };
+            if e.bridge && cfg.bridge == BridgePolicy::BlockWater {
+                let over_flood = |i: usize| flood.is_some_and(|fl| fl.state[i].is_flood());
+                if cells().into_iter().any(|i| river[i] || over_flood(i)) {
+                    open = false;
+                    stats.bridges_closed += 1;
+                }
+            }
+            if let (true, Some(fl)) = (open, flood) {
+                let cells = cells();
                 let any = |f: &dyn Fn(usize) -> bool| cells.iter().any(|&i| f(i));
                 if e.underground {
                     open = !any(&|i| fl.near_flood_tunnel[i]);
@@ -359,6 +399,106 @@ pub fn accessibility(
     per_site.concat()
 }
 
+/// Street path from each district node to the site, as in `accessibility`
+/// (same edge weights and cutoff), for drawing. `to[k]` is a district's snap
+/// node; returns the UTM polyline district node → site node per target, or None
+/// if the site is out of reach. Ties may pick another path of equal walking time.
+pub fn routes(net: &WalkNet, edges: &[EdgeState], site: Snap, to: &[u32], t_max: u32) -> Vec<Option<Vec<[f64; 2]>>> {
+    let n = net.xy.len();
+    let mut dist = vec![u32::MAX; n];
+    // Edge used to reach each node from the site side.
+    let mut via = vec![u32::MAX; n];
+    let cutoff = (t_max as f64 - site.access_s).max(0.0) as u32;
+    let mut heap = BinaryHeap::new();
+    dist[site.node as usize] = 0;
+    heap.push(Reverse((0u32, site.node)));
+    while let Some(Reverse((d, u))) = heap.pop() {
+        if d > dist[u as usize] {
+            continue;
+        }
+        for &k in &net.adj[u as usize] {
+            let (e, st) = (&net.edges[k as usize], edges[k as usize]);
+            if !st.open {
+                continue;
+            }
+            let (v, w) = if e.a == u { (e.b, st.w_ba) } else { (e.a, st.w_ab) };
+            let nd = d.saturating_add(w);
+            if nd <= cutoff && nd < dist[v as usize] {
+                dist[v as usize] = nd;
+                via[v as usize] = k;
+                heap.push(Reverse((nd, v)));
+            }
+        }
+    }
+    to.iter()
+        .map(|&start| {
+            if dist[start as usize] == u32::MAX {
+                return None;
+            }
+            let mut path = vec![net.xy[start as usize]];
+            let mut u = start;
+            while u != site.node {
+                let e = &net.edges[via[u as usize] as usize];
+                // Edge geometry runs a → b; walk it from u towards the site.
+                if e.a == u {
+                    path.extend(e.geom.iter().skip(1));
+                    u = e.b;
+                } else {
+                    path.extend(e.geom.iter().rev().skip(1));
+                    u = e.a;
+                }
+            }
+            Some(path)
+        })
+        .collect()
+}
+
+/// Nodes with a hazard-free street route to the edge of the modelled domain (a
+/// supply route from outside): BFS over open edges none of whose sample points
+/// lie in a `blocked` cell, from nodes within `edge_m` of the grid's lon/lat bbox.
+pub fn hazard_free_access(
+    net: &WalkNet,
+    edges: &[EdgeState],
+    g: &GridSpec,
+    bbox: [f64; 4],
+    edge_m: f64,
+    sample_m: f64,
+    blocked: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let safe: Vec<bool> = net
+        .edges
+        .iter()
+        .zip(edges)
+        .map(|(e, s)| s.open && sample(&e.geom, sample_m).into_iter().all(|p| g.cell_of(p).is_some_and(|i| !blocked(i))))
+        .collect();
+    let mut reach = vec![false; net.xy.len()];
+    let mut stack = Vec::new();
+    for (n, &xy) in net.xy.iter().enumerate() {
+        let [lon, lat] = g.to_lonlat(xy);
+        let m_lat = 111_000.0;
+        let m_lon = m_lat * lat.to_radians().cos();
+        let d = ((lon - bbox[0]) * m_lon).min((bbox[2] - lon) * m_lon).min((lat - bbox[1]) * m_lat).min((bbox[3] - lat) * m_lat);
+        if d <= edge_m && net.adj[n].iter().any(|&e| safe[e as usize]) {
+            reach[n] = true;
+            stack.push(n);
+        }
+    }
+    while let Some(n) = stack.pop() {
+        for &e in &net.adj[n] {
+            if !safe[e as usize] {
+                continue;
+            }
+            let ed = &net.edges[e as usize];
+            let m = if ed.a as usize == n { ed.b } else { ed.a } as usize;
+            if !reach[m] {
+                reach[m] = true;
+                stack.push(m);
+            }
+        }
+    }
+    reach
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,9 +536,11 @@ mod tests {
                 .collect()
         };
         let fl = FloodLayers { state: &states, depth: &depth, near_flood_tunnel: &near };
-        let cfg = Config::default();
+        // Spec behaviour for bridges (T-tests); block_water is tested separately.
+        let cfg = Config { bridge: BridgePolicy::AllowFlagged, ..Config::default() };
         let dem = vec![100.0; g.len()];
-        let (es, _) = update_edges(&net, &g, &dem, Some(&fl), &cfg);
+        let water = vec![false; g.len()];
+        let (es, _) = update_edges(&net, &g, &dem, &water, Some(&fl), &cfg);
         let snap = |n: u32| Some(Snap { node: n, dist_m: 0.0, access_s: 0.0 });
         let acc = accessibility(&net, &es, &[snap(0)], &[snap(3)], 1800);
         (es, acc)
@@ -448,5 +590,30 @@ mod tests {
         assert_eq!(es[2].w_ab, 120); // 80 s × 1.5
         assert_eq!(acc[0].t, 80 + 80 + 120);
         assert_ne!(acc[0].flags & FLAG_UNVERIFIED, 0);
+    }
+
+    #[test]
+    fn route_follows_streets() {
+        let (es, _) = run(vec![State::Dry; 300], false);
+        let (net, _) = line();
+        let site = Snap { node: 3, dist_m: 0.0, access_s: 0.0 };
+        let r = routes(&net, &es, site, &[0, 3], 1800);
+        assert_eq!(r[0].as_deref(), Some(&[[50.0, 110.0], [150.0, 110.0], [250.0, 110.0], [350.0, 110.0]][..]));
+        assert_eq!(r[1].as_deref(), Some(&[[350.0, 110.0]][..]));
+        assert!(routes(&net, &es, site, &[0], 100)[0].is_none()); // 240 s > cutoff
+    }
+
+    #[test]
+    fn bridge_over_river_closed_by_default() {
+        let (net, g) = line();
+        let dem = vec![100.0; g.len()];
+        let mut water = vec![false; g.len()];
+        water[cell(&g, 190.0, 110.0)] = true; // river under the bridge (edge 1)
+        let (es, stats) = update_edges(&net, &g, &dem, &water, None, &Config::default());
+        assert!(es[0].open && !es[1].open && es[2].open);
+        assert_eq!(stats.bridges_closed, 1);
+        let cfg = Config { bridge: BridgePolicy::AllowFlagged, ..Config::default() };
+        let (es, _) = update_edges(&net, &g, &dem, &water, None, &cfg);
+        assert!(es[1].open);
     }
 }

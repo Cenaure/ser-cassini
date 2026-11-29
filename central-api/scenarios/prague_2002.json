@@ -1,0 +1,19 @@
+{
+  "gauge_source": "request",
+  "gauges": [
+    {
+      "station_id": "0-203-1-200100",
+      "name": "Praha - Chuchle",
+      "river": "Vltava",
+      "longitude": 14.3968736,
+      "latitude": 50.0274827,
+      "gauge_zero_m": 186.51,
+      "vertical_datum": "Bpv",
+      "baseline_stage_m": 0.67,
+      "stage_m": 7.82,
+      "provider": "archived Prague 2002 scenario (DETECTOR V4/V5 spec §2, §4); peak stage, not acquisition-time stage"
+    }
+  ],
+  "scenario": { "type": "prescribed_stage" },
+  "aoi": [14.38, 50.06, 14.48, 50.11]
+}

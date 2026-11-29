@@ -38,6 +38,43 @@ fn ll(p: [f64; 2]) -> [f64; 2] {
     [(p[0] * 1e6).round() / 1e6, (p[1] * 1e6).round() / 1e6]
 }
 
+/// Street polyline (UTM) per assignment, one Dijkstra per site with assignments,
+/// sites spread over all cores.
+fn street_paths(r: &Run, assignments: &[(usize, usize, f64, Option<u32>, bool, u8, bool)]) -> Vec<Option<Vec<[f64; 2]>>> {
+    let mut by_site: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for (k, a) in assignments.iter().enumerate() {
+        if r.site_snap[a.1].is_some() && r.district_snap[a.0].is_some() {
+            by_site.entry(a.1).or_default().push(k);
+        }
+    }
+    let jobs: Vec<(usize, Vec<usize>)> = by_site.into_iter().collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len().max(1));
+    let t_max = r.req.config.reach_s();
+    let mut out = vec![None; assignments.len()];
+    let done: Vec<Vec<(usize, Option<Vec<[f64; 2]>>)>> = std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let w = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((j, ks)) = jobs.get(w) else { break done };
+                        let to: Vec<u32> = ks.iter().map(|&k| r.district_snap[assignments[k].0].unwrap().node).collect();
+                        let paths = network::routes(&r.city.net, &r.edges, r.site_snap[*j].unwrap(), &to, t_max);
+                        done.extend(ks.iter().copied().zip(paths));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    for (k, p) in done.into_iter().flatten() {
+        out[k] = p;
+    }
+    out
+}
+
 fn feature(geom: Value, props: Value) -> Value {
     json!({ "type": "Feature", "geometry": geom, "properties": props })
 }
@@ -66,7 +103,10 @@ pub fn build(r: &Run) -> Output {
     let mut within_t0 = 0.0;
     let mut walk_total = 0.0;
     let mut flagged = 0.0;
+    let mut by_fallback = 0.0;
+    let mut d_has_pair = vec![false; r.districts.len()];
     for (k, pr) in p.pairs.iter().enumerate() {
+        d_has_pair[r.prob_districts[pr.i]] = true;
         let people = pair_people.get(k).copied().unwrap_or(0.0);
         if people <= 0.0 {
             continue;
@@ -84,13 +124,16 @@ pub fn build(r: &Run) -> Output {
         if r.pair_flags[k] != 0 {
             flagged += people;
         }
-        assignments.push((i, pr.j, people, Some(pr.t), late, r.pair_flags[k]));
+        if pr.fallback {
+            by_fallback += people;
+        }
+        assignments.push((i, pr.j, people, Some(pr.t), late, r.pair_flags[k], pr.fallback));
     }
     for &(i, j, people) in &r.fixed {
         load[j] += people;
         d_served[i] += people;
         within_t0 += people;
-        assignments.push((i, j, people, None, false, 0));
+        assignments.push((i, j, people, None, false, 0, false));
     }
 
     let open = |j: usize| sol.is_some_and(|s| s.x[j]);
@@ -122,6 +165,9 @@ pub fn build(r: &Run) -> Output {
         if st.status == SiteStatus::DryByData && cfg.mode == Mode::Respond {
             flags.push("PROVISIONAL");
         }
+        if r.fallback_site[j] {
+            flags.push("BELOW_MIN_CAPACITY");
+        }
         let props = json!({
             "id": s.id, "name": s.name, "kind": s.kind, "source": s.source,
             "status": st.status, "provisional": st.status == SiteStatus::DryByData,
@@ -141,7 +187,7 @@ pub fn build(r: &Run) -> Output {
     let mut unavailable_features = Vec::new();
     for j in 0..n_sites {
         let st = &r.site_status[j];
-        if r.eligible[j] && cfg.usable_statuses.contains(&st.status) {
+        if r.eligible[j] {
             continue;
         }
         let s = &r.sites[j];
@@ -176,6 +222,9 @@ pub fn build(r: &Run) -> Output {
         v
     };
     let (mut red_deficit, mut struct_deficit) = (0u32, 0u32);
+    // Unserved people by cause: no street to start from, no eligible site within
+    // walking reach (fallback limit included), or every reachable site full.
+    let mut unserved_by = [0.0f64; 3];
     let mut districts = Vec::new();
     let mut district_features = Vec::new();
     for (i, d) in r.districts.iter().enumerate() {
@@ -186,9 +235,15 @@ pub fn build(r: &Run) -> Output {
             struct_deficit += x.structural_deficit;
         }
         let no_network = d.demand > 0.0 && r.district_snap[i].is_none();
+        let unserved = (d.demand - d_served[i]).max(0.0);
+        let reason = (unserved > 0.0).then(|| {
+            let k = if no_network { 0 } else if !d_has_pair[i] { 1 } else { 2 };
+            unserved_by[k] += unserved;
+            ["NO_NETWORK", "NO_SITE_IN_REACH", "CAPACITY"][k]
+        });
         let props = json!({
             "id": d.id, "population": d.population, "demand": d.demand, "served": d_served[i],
-            "late": d_late[i], "unserved": (d.demand - d_served[i]).max(0.0), "rescue": d.rescue,
+            "late": d_late[i], "unserved": unserved, "unserved_reason": reason, "rescue": d.rescue,
             "coverage": ratio(d_served[i], d.demand),
             "timely_coverage": ratio(d_served[i] - d_late[i], d.demand),
             "redundancy": red, "n1_shortfall": n1_by_district[i],
@@ -203,15 +258,23 @@ pub fn build(r: &Run) -> Output {
     // ---------- assignments ----------
     let mut assignment_rows = Vec::new();
     let mut assignment_features = Vec::new();
-    for &(i, j, people, t, late, flags) in &assignments {
+    let paths = street_paths(r, &assignments);
+    for (&(i, j, people, t, late, flags, fallback), path) in assignments.iter().zip(paths) {
         let a = ll(g.to_lonlat(r.districts[i].xy));
         let b = ll(r.sites[j].lonlat);
+        // District → its street node → streets → site's node → site; a straight
+        // line only when no route is known (a site kept from an earlier run that
+        // is out of reach now).
+        let line: Vec<[f64; 2]> = match path {
+            Some(p) => std::iter::once(a).chain(p.into_iter().map(|q| ll(g.to_lonlat(q)))).chain([b]).collect(),
+            None => vec![a, b],
+        };
         let props = json!({
             "district": r.districts[i].id, "site": r.sites[j].id, "people": people,
-            "walk_s": t, "late": late, "route_flags": network::flag_names(flags),
+            "walk_s": t, "late": late, "route_flags": network::flag_names(flags), "fallback": fallback,
             "fixed_from_previous_run": t.is_none(),
         });
-        assignment_features.push(feature(json!({ "type": "LineString", "coordinates": [a, b] }), props.clone()));
+        assignment_features.push(feature(json!({ "type": "LineString", "coordinates": line }), props.clone()));
         assignment_rows.push(props);
     }
 
@@ -225,6 +288,10 @@ pub fn build(r: &Run) -> Output {
         "walking_demand": demand,
         "served": served,
         "unserved": (demand - served).max(0.0),
+        "unserved_by_reason": {
+            "no_network": unserved_by[0], "no_site_in_reach": unserved_by[1], "capacity": unserved_by[2],
+        },
+        "served_by_fallback": by_fallback,
         "served_within_t0": within_t0,
         "rescue_demand": rescue,
         "stations_open": stations.len(),
@@ -267,6 +334,38 @@ pub fn build(r: &Run) -> Output {
         "max_depth_m": r.flood.as_ref().map(|f| f.depth.iter().copied().filter(|d| d.is_finite()).fold(0f32, f32::max)),
     });
 
+    // Say what it would take to place the rest.
+    let mut warnings = r.warnings.0.clone();
+    let mut warn = |code: &str, msg: String| warnings.push(json!({ "code": code, "message": msg }));
+    if unserved_by[2] > 0.5 {
+        let q = (0..n_sites).filter(|&j| r.eligible[j]).map(|j| r.sites[j].q).fold(0.0, f64::max);
+        let more = if q > 0.0 { format!("; at least {} more modules", (unserved_by[2] / q).ceil()) } else { String::new() };
+        let stock = if cfg.modules_available.is_some_and(|m| new_modules >= m) { "module stock used up" } else { "reachable sites full" };
+        warn("UNSERVED_CAPACITY", format!("{:.0} people can reach a safe site but find no room ({stock}{more})", unserved_by[2]));
+    }
+    if unserved_by[1] > 0.5 {
+        warn(
+            "UNSERVED_OUT_OF_REACH",
+            format!(
+                "{:.0} people have no safe site within a {} min walk: they need transport",
+                unserved_by[1],
+                cfg.reach_s() / 60
+            ),
+        );
+    }
+    if unserved_by[0] > 0.5 {
+        warn("UNSERVED_NO_NETWORK", format!("{:.0} people have no walkable street within {} m", unserved_by[0], cfg.snap_m));
+    }
+    if by_fallback > 0.5 {
+        warn(
+            "FALLBACK_USED",
+            format!(
+                "{by_fallback:.0} people walk longer than {} min or go to a site below min_station_capacity: the regular rules leave no room for them",
+                cfg.t_max_s / 60
+            ),
+        );
+    }
+
     let status = match r.milp.status {
         milp::Status::Optimal => "OPTIMAL",
         milp::Status::Feasible => "FEASIBLE",
@@ -295,7 +394,22 @@ pub fn build(r: &Run) -> Output {
             "crs": format!("EPSG:{}", g.utm.epsg()),
             "grid_m": g.cell,
         },
-        "warnings": r.warnings.0,
+        "warnings": warnings,
+        "prediction": r.prediction.map(|(p, ex)| json!({
+            "model_version": p.manifest["model_version"],
+            "exclusion_policy": p.manifest["exclusion_policy"],
+            "scenario_type": p.manifest["scenario_type"],
+            "reference_time": p.manifest["reference_time"],
+            "vertical_datum_verified": false,
+            "forecast_skill_validated": false,
+            "terrain": p.manifest["terrain"]["dataset"],
+            "areas_km2": p.manifest["areas_km2"],
+            "gauges": p.gauges.iter().filter(|g| g.usable).map(|g| json!({
+                "station_id": g.station_id, "name": g.name, "river": g.river, "stage_m": g.stage_m, "peak_h_m": g.peak_h_m,
+            })).collect::<Vec<_>>(),
+            "excluded_candidates": ex,
+            "exclusion_note": "counts overlap (a site can hit several causes); access counts only sites not already excluded by a hazard; no fallback to V4 if the plan is infeasible",
+        })),
         "data_gaps": assumptions::data_gaps(population, flood_in.is_some_and(|f| f.extent.is_some())),
         "limitations": LIMITATIONS,
         "summary": summary,
@@ -312,9 +426,16 @@ pub fn build(r: &Run) -> Output {
         },
         "flood_raster": {
             "bounds": r.city.bbox,
-            "legend": {
-                "PERMANENT_WATER": "#1f4e9c", "FLOODED": "#2f8cff", "FLOODED_INFERRED": "#7fd3ff",
-                "AT_RISK": "#ff9d2f", "UNKNOWN": "#9a9a9a", "DRY": "transparent",
+            "legend": if r.prediction.is_some() {
+                json!({
+                    "PERMANENT_WATER": "#1f4e9c", "HIGH_RISK_V4": "#d7301f", "POTENTIAL_FLOOD_HAND": "#fd8d3c",
+                    "UNKNOWN": "#9a9a9a", "CANDIDATE": "transparent",
+                })
+            } else {
+                json!({
+                    "PERMANENT_WATER": "#1f4e9c", "FLOODED": "#2f8cff", "FLOODED_INFERRED": "#7fd3ff",
+                    "AT_RISK": "#ff9d2f", "UNKNOWN": "#9a9a9a", "DRY": "transparent",
+                })
             },
         },
         "config": cfg,
@@ -336,6 +457,9 @@ fn render_png(r: &Run) -> Vec<u8> {
             let c: [u8; 4] = match r.state[i] {
                 State::Dry => continue,
                 State::PermanentWater => [0x1f, 0x4e, 0x9c, 200],
+                // Predicted zones: red V4, orange HAND-only.
+                State::Flooded if r.prediction.is_some() => [0xd7, 0x30, 0x1f, 190],
+                State::AtRisk if r.prediction.is_some() => [0xfd, 0x8d, 0x3c, 160],
                 State::Flooded => [0x2f, 0x8c, 0xff, 200],
                 State::FloodedInferred => [0x7f, 0xd3, 0xff, 200],
                 State::AtRisk => [0xff, 0x9d, 0x2f, 150],

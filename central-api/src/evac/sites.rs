@@ -82,7 +82,7 @@ pub struct SiteGeo {
     pub omega: Vec<usize>,
 }
 
-fn percentile(mut v: Vec<f64>, p: f64) -> Option<f64> {
+pub(crate) fn percentile(mut v: Vec<f64>, p: f64) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
@@ -129,6 +129,28 @@ pub fn geo(s: &Site, g: &GridSpec, dem: &[f32], hand: &Hand, cfg: &Config) -> Si
         _ => (None, None),
     };
     SiteGeo { ground_m: percentile(ring_z, 0.1), hand_m, group, group_label, omega }
+}
+
+/// Why a site cannot be an evacuation spot whatever the flood (None = it can):
+/// unsuitable, lower than `plan_min_hand_m` above the river (when `check_height`),
+/// or smaller than `min_station_capacity` (pre-installed sites exempt).
+pub fn rule_out(s: &Site, geo: &SiteGeo, cfg: &Config, preinstalled: bool, check_height: bool) -> Option<String> {
+    if !s.suitable.unwrap_or(cfg.assume_osm_sites_suitable) {
+        return Some("not suitable".into());
+    }
+    if let (true, Some(min)) = (check_height, cfg.plan_min_hand_m) {
+        if !geo.hand_m.is_some_and(|h| h >= min) {
+            let h = geo.hand_m.map_or("unknown".into(), |h| format!("{h:.1} m"));
+            return Some(format!("height above river {h} < plan_min_hand_m {min} m"));
+        }
+    }
+    if let Some(min) = cfg.min_station_capacity {
+        let cap = s.base + s.q * s.max_modules as f64;
+        if cap < min && !preinstalled {
+            return Some(format!("capacity {cap:.0} < min_station_capacity {min:.0}"));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Serialize)]

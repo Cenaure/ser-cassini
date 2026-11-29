@@ -11,6 +11,8 @@ pub struct Hand {
     pub hand: Vec<f32>,
     /// Land component after removing channels (dilated 1 cell) and reference water.
     pub bank: Vec<u32>,
+    /// D8 flow accumulation, m² of the grid draining through each cell.
+    pub drained_m2: Vec<f32>,
 }
 
 #[derive(PartialEq)]
@@ -113,7 +115,8 @@ pub fn compute(g: &GridSpec, dem: &[f32], reference_water: &[bool], channel_area
         }
     }
     let (bank, _) = label_components(g, |i| !blocked[i]);
-    Hand { hand, bank }
+    let drained_m2 = acc.iter().map(|&a| (a as f64 * g.cell * g.cell) as f32).collect();
+    Hand { hand, bank, drained_m2 }
 }
 
 /// Index of the HAND band for bin edges `bands` (e.g. [2, 5, 10] → 0..=3).

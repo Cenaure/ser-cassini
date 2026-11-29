@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
-use highs::{Col, HighsModelStatus, HighsSolutionStatus, Model, RowProblem, Sense};
+use highs::{Col, HighsModelStatus, HighsSolutionStatus, RowProblem, Sense};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -212,6 +212,19 @@ fn build(p: &Problem) -> (RowProblem, Vars) {
             pb.add_row(..=-s.fixed_load, row);
         }
     }
+    // y_ij ≤ min(P_i, max C_j) x_j: implied by C2 + C5 for integer x, so the
+    // optimum is unchanged, but without it the LP relaxation can open a site by a
+    // fraction just large enough for its load, which makes the station-count
+    // stages very slow to prove.
+    for (k, pr) in p.pairs.iter().enumerate() {
+        let s = &p.sites[pr.j];
+        if !s.eligible {
+            continue;
+        }
+        let cmax = s.base + s.q * s.max_modules.max(s.pre_modules.unwrap_or(0)) as f64;
+        let ub = p.demand[pr.i].min(cmax);
+        pb.add_row(..=0.0, [(vars.y[k], 1.0), (vars.x[pr.j], -ub)]);
+    }
     // C4: Σ_j y_ij + u_i = P_i.
     for i in 0..n_i {
         let row = by_district[i].iter().map(|&k| (vars.y[k], 1.0)).chain([(vars.u[i], 1.0)]);
@@ -337,30 +350,45 @@ fn pre_modules(p: &Problem) -> f64 {
 
 pub fn solve(p: &Problem) -> MilpResult {
     let start = Instant::now();
-    let (pb, vars) = build(p);
-    let mut model = pb.optimise(Sense::Minimise);
-    model.make_quiet();
+    let (_, vars) = build(p);
     let mut incumbent: Option<Vec<f64>> = None;
     let mut stages = Vec::new();
     let mut status = Status::Optimal;
-    let mut prev: Vec<(Col, f64)> = Vec::new();
+    let mut locks: Vec<(Vec<(Col, f64)>, f64)> = Vec::new();
 
     for (k, &obj) in p.order.iter().enumerate() {
         let stage_start = Instant::now();
-        for &(c, _) in &prev {
-            model.change_column_cost(c, 0.0);
-        }
+        // A fresh HiGHS instance per stage (same columns, plus the locks so far),
+        // started from the previous stage's solution, which satisfies every lock.
         let t = terms(p, &vars, obj);
-        for &(c, w) in &t {
-            model.change_column_cost(c, w);
+        let solve_stage = |start_from: Option<&Vec<f64>>| {
+            let (mut pb, _) = build(p);
+            for (row, lock) in &locks {
+                pb.add_row(..=*lock, row.iter().copied());
+            }
+            let mut model = pb.optimise(Sense::Minimise);
+            model.make_quiet();
+            for &(c, w) in &t {
+                model.change_column_cost(c, w);
+            }
+            let remaining = (p.time_limit_s - start.elapsed().as_secs_f64()).max(1.0);
+            model.set_option("time_limit", remaining);
+            if let Some(sol) = start_from {
+                model.set_solution(Some(sol), None, None, None);
+            }
+            model.solve()
+        };
+        let mut solved = solve_stage(incumbent.as_ref());
+        // HiGHS (1.16) can mis-evaluate a MIP start after presolve and report a
+        // smaller optimum than the solution it returns (spec test T2). Its reported
+        // objective then disagrees with the returned columns: solve again cold.
+        if incumbent.is_some() && solved.primal_solution_status() == HighsSolutionStatus::Feasible {
+            let v = eval(&t, solved.get_solution().columns());
+            if (solved.objective_value() - v).abs() > 1e-6 * v.abs().max(1.0) {
+                println!("  evac: {obj:?}: HiGHS mis-evaluated the MIP start, re-solving without it");
+                solved = solve_stage(None);
+            }
         }
-        let remaining = (p.time_limit_s - start.elapsed().as_secs_f64()).max(1.0);
-        model.set_option("time_limit", remaining);
-        // No solver warm start: HiGHS's setSolution on a re-solved MIP instance
-        // returned stale "optimal" values after the objective changed (spec test T2
-        // fails with it). The previous stage's solution satisfies every lock, so it
-        // serves as the incumbent instead.
-        let solved = model.solve();
         let ms = solved.status();
         let gap = if ms == HighsModelStatus::Optimal { Some(0.0) } else { Some(solved.mip_gap()).filter(|g| g.is_finite()) };
         let found = (solved.primal_solution_status() == HighsSolutionStatus::Feasible)
@@ -389,12 +417,8 @@ pub fn solve(p: &Problem) -> MilpResult {
         });
         // Lock Z_k ≤ z* before the next stage.
         let lock = if obj.integer() { raw.round() } else { raw + 1e-6 * raw.abs().max(1.0) };
-        model = Model::from(solved);
-        if k + 1 < p.order.len() {
-            model.add_row(..=lock, t.iter().copied());
-        }
+        locks.push((t, lock));
         incumbent = Some(sol);
-        prev = t;
     }
     // Skipped stages after a failure are still reported.
     for &obj in &p.order[stages.len()..] {

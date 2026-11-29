@@ -148,7 +148,7 @@ pub fn build(r: &Run) -> Output {
         let reason = if !cfg.usable_statuses.contains(&st.status) {
             st.reason.clone().unwrap_or_else(|| format!("{:?}", st.status))
         } else {
-            "not eligible (suitability 0 or below plan_min_hand_m)".into()
+            r.ineligible[j].clone().unwrap_or_else(|| "not eligible".into())
         };
         let props = json!({
             "id": s.id, "name": s.name, "kind": s.kind, "status": st.status, "reason": reason,

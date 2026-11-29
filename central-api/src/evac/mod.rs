@@ -236,6 +236,7 @@ pub(crate) struct Run<'a> {
     pub site_geo: Vec<sites::SiteGeo>,
     pub site_status: Vec<sites::StatusResult>,
     pub eligible: Vec<bool>,
+    pub ineligible: Vec<Option<String>>,
     pub pre_modules: Vec<Option<u32>>,
     pub problem: milp::Problem,
     /// MILP district index → index into `districts`.
@@ -413,18 +414,33 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         .zip(&site_geo)
         .map(|(s, geo)| sites::status(geo, s, g, req.site_status.get(&s.id).copied(), sf.as_ref(), cfg))
         .collect();
-    let eligible: Vec<bool> = site_list
+    // Why a usable-status site is not a candidate (None = eligible).
+    let ineligible: Vec<Option<String>> = site_list
         .iter()
         .zip(&site_geo)
-        .zip(&site_status)
-        .map(|((s, geo), st)| {
-            let suitable = s.suitable.unwrap_or(cfg.assume_osm_sites_suitable);
-            let hand_ok = match (cfg.mode, cfg.plan_min_hand_m) {
-                (Mode::Plan, Some(min)) => geo.hand_m.is_some_and(|h| h >= min),
-                _ => true,
-            };
-            suitable && hand_ok && cfg.usable_statuses.contains(&st.status)
+        .map(|(s, geo)| {
+            if !s.suitable.unwrap_or(cfg.assume_osm_sites_suitable) {
+                return Some("not suitable".into());
+            }
+            if let (Mode::Plan, Some(min)) = (cfg.mode, cfg.plan_min_hand_m) {
+                if !geo.hand_m.is_some_and(|h| h >= min) {
+                    let h = geo.hand_m.map_or("unknown".into(), |h| format!("{h:.1} m"));
+                    return Some(format!("height above river {h} < plan_min_hand_m {min} m"));
+                }
+            }
+            if let Some(min) = cfg.min_station_capacity {
+                let cap = s.base + s.q * s.max_modules as f64;
+                if cap < min && !pre.contains_key(s.id.as_str()) {
+                    return Some(format!("capacity {cap:.0} < min_station_capacity {min:.0}"));
+                }
+            }
+            None
         })
+        .collect();
+    let eligible: Vec<bool> = ineligible
+        .iter()
+        .zip(&site_status)
+        .map(|(why, st)| why.is_none() && cfg.usable_statuses.contains(&st.status))
         .collect();
     for (s, st) in site_list.iter().zip(&site_status) {
         if st.conflict {
@@ -463,23 +479,39 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         let demand: Vec<i64> = districts.iter().map(|d| d.demand as i64).collect();
         let all: Vec<(usize, usize, u32)> = access.iter().map(|a| (a.i, a.j, a.t)).collect();
         let mut used = vec![false; all.len()];
-        for with_modules in [false, true] {
-            let capacity: Vec<i64> = site_list
-                .iter()
-                .enumerate()
-                .map(|(j, s)| {
-                    let m = if with_modules { s.max_modules.max(pre_modules[j].unwrap_or(0)) } else { pre_modules[j].unwrap_or(0) };
-                    if eligible[j] { (s.base + s.q * m as f64) as i64 } else { 0 }
+        // The two flows are independent: run them side by side (the push recurses,
+        // hence the stack size of the evacuation thread).
+        let flows: Vec<flow::FlowResult> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = [false, true]
+                .into_iter()
+                .map(|with_modules| {
+                    let capacity: Vec<i64> = site_list
+                        .iter()
+                        .enumerate()
+                        .map(|(j, s)| {
+                            let m = if with_modules { s.max_modules.max(pre_modules[j].unwrap_or(0)) } else { pre_modules[j].unwrap_or(0) };
+                            if eligible[j] { (s.base + s.q * m as f64) as i64 } else { 0 }
+                        })
+                        .collect();
+                    let (demand, all) = (&demand, &all);
+                    std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn_scoped(sc, move || {
+                            flow::assign(&flow::FlowInput {
+                                demand,
+                                capacity: &capacity,
+                                reserve_free: None,
+                                pairs: all,
+                                t0: cfg.t0_s,
+                                reserve_before_late: true,
+                            })
+                        })
+                        .expect("spawn flow thread")
                 })
                 .collect();
-            let f = flow::assign(&flow::FlowInput {
-                demand: &demand,
-                capacity: &capacity,
-                reserve_free: None,
-                pairs: &all,
-                t0: cfg.t0_s,
-                reserve_before_late: true,
-            });
+            jobs.into_iter().map(|j| j.join().expect("flow thread panicked")).collect()
+        });
+        for f in flows {
             for (u, x) in used.iter_mut().zip(f.flow) {
                 *u |= x > 0;
             }
@@ -617,6 +649,7 @@ pub fn run(city: &CityData, req: &Request) -> Result<Output> {
         site_geo,
         site_status,
         eligible,
+        ineligible,
         pre_modules,
         problem,
         prob_districts,

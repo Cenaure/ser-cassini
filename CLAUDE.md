@@ -117,22 +117,30 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
   and falls back to OSM; `provenance.population` in the response says which one ran.
 - No Copernicus GFM connection yet: `respond` takes `flood.extent` GeoJSON, or
   `flood.synthetic_rise_m` (river + N m over HAND, flagged `SYNTHETIC_FLOOD`).
-- HiGHS's `setSolution` on a re-solved MIP returned stale "optimal" values after an
-  objective change, so stages don't warm-start the solver; the previous stage's solution
-  is kept as the fallback incumbent instead (`milp.rs`). Re-checked with highs 2.4: a warm
-  start makes spec test T2 fail.
+- Each MILP stage builds a fresh HiGHS model (locks so far as rows) and passes the previous
+  stage's solution as a MIP start. HiGHS 1.16 sometimes mis-evaluates a start after presolve
+  and reports a smaller optimum than the solution it returns (spec test T2); `milp.rs` detects
+  the mismatch (reported objective ≠ objective of the returned columns) and re-solves cold.
+- `build` adds `y_ij ≤ min(P_i, C_j^max)·x_j` per pair. Implied for integer x (no solution
+  changes), but it tightens the LP relaxation of the station-count stages a lot.
 - Stage H uses vector (lexicographic) costs instead of big-M weights: same optimum, no i64 overflow.
   The flow search recurses, so runs execute on a thread with a 256 MB stack (server and CLI).
 - `respond` refuses to run without `config.modules_available` (spec: required). It is the
   only brake on opening sites, since there are no costs.
 - The spec's 120 s budget covers the MILP stages only; preparation and the pruning flows
-  add to it. City-wide `plan` runs usually end `FEASIBLE` (time limit, best found); each
-  stage reports HiGHS's `gap` (0 = proven). Central Prague box, plan, 50 modules:
-  `new_stations` takes ~100 s and stops at 544 with gap 0.55% (optimum ≥ 541); it stayed
-  unproven after 13 min too. `new_modules`/`walk` then find nothing better than the
-  incumbent, even with 25 s each (cold restart under tight locks), so capping a stage's
-  share of the budget didn't help. Walking times barely suffer: stage H assigns people
-  optimally to whichever sites are open.
+  add to it. Central Prague box (14.39,50.06,14.45,50.10), plan, 50 modules, defaults:
+  62 stations, all stages proven optimal, ~16 s end to end. With the old site rules
+  (`plan_min_hand_m: null, min_station_capacity: null`) every building is a candidate:
+  ~540 stations and `new_stations` stops at the time limit (gap ~0.4%).
+- Site rules: `plan_min_hand_m` (default 5 m, plan only) drops sites whose HAND (10th
+  percentile around the site, 1 km² channels, so streams count too) is lower;
+  `min_station_capacity` (default 1000 people, both modes, pre-installed sites exempt)
+  drops sites whose building + all-modules capacity is smaller. In plan every resident
+  is demand, so with few large sites much of the demand ends up `unserved`; respond with
+  `synthetic_rise_m` counts only people in or near the flood.
+- Speed: accessibility runs one Dijkstra per site on all cores; the two pruning flows run
+  in parallel; the min-cost flow uses a CSR arc array and stops each Dijkstra at the sink
+  (potentials identical, so flows are bit-identical to the plain version).
 - Routing is real (Dijkstra over the OSM walk graph, flood-updated), but `assignments`
   GeoJSON draws a straight district → site line; the street path is not returned yet.
 - The OSM-only population estimate looked ~30% high for central Prague (281k in the

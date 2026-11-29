@@ -111,6 +111,8 @@ pub struct Config {
     // Stage C
     pub channel_area_km2: f64,
     pub hand_bands_m: Vec<f64>,
+    /// Plan: sites need at least this height above the nearest channel (HAND, 10th
+    /// percentile around the site), so stations stay out of the flood plain.
     pub plan_min_hand_m: Option<f64>,
     // Stage D/E
     pub district_cell_m: f64,
@@ -143,6 +145,10 @@ pub struct Config {
     /// OSM candidates have no surveyed suitability. true: S_j = 1 with
     /// NEEDS_SITE_CHECK; false: S_j = 0 as the spec says for unknown suitability.
     pub assume_osm_sites_suitable: bool,
+    /// Sites whose full potential capacity (building + all modules) is below this
+    /// are not candidates, so the plan uses a few large evacuation points instead
+    /// of many small buildings. Pre-installed sites are always kept. None = no minimum.
+    pub min_station_capacity: Option<f64>,
 }
 
 impl Default for Config {
@@ -174,7 +180,7 @@ impl Default for Config {
             at_risk_distance_m: 1000.0,
             channel_area_km2: 1.0,
             hand_bands_m: vec![2.0, 5.0, 10.0],
-            plan_min_hand_m: None,
+            plan_min_hand_m: Some(5.0),
             district_cell_m: 200.0,
             snap_m: 250.0,
             need_share: 1.0,
@@ -198,6 +204,7 @@ impl Default for Config {
             timeout_s: 120.0,
             max_sites_per_district: Some(12),
             assume_osm_sites_suitable: true,
+            min_station_capacity: Some(1000.0),
         }
     }
 }
@@ -312,6 +319,12 @@ impl Config {
             if self.mode == Mode::Respond && o.contains(&Objective::Reserve) && self.rho() >= 1.0 {
                 bail!("reserve in respond needs rho < 1");
             }
+        }
+        if let Some(h) = self.plan_min_hand_m {
+            nonneg("plan_min_hand_m", h)?;
+        }
+        if let Some(c) = self.min_station_capacity {
+            nonneg("min_station_capacity", c)?;
         }
         if self.max_sites_per_district == Some(0) {
             bail!("max_sites_per_district must be ≥ 1");

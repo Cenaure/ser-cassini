@@ -23,59 +23,97 @@ fn sub(a: Cost, b: Cost) -> Cost {
 }
 
 struct Arc {
-    to: usize,
+    to: u32,
+    /// Index of the paired arc in the other direction.
+    rev: u32,
     cap: i64,
     cost: Cost,
 }
 
+/// Arcs are stored per tail node in one contiguous array (CSR), in the order they
+/// were added, so the shortest-path and push loops scan memory sequentially.
 struct Net {
+    n: usize,
+    edges: Vec<(u32, u32, i64, Cost)>,
     arcs: Vec<Arc>,
-    adj: Vec<Vec<usize>>,
+    /// arcs[start[u]..start[u + 1]] leave u.
+    start: Vec<usize>,
+    /// Edge → its forward arc.
+    pos: Vec<usize>,
 }
 
 impl Net {
     fn new(n: usize) -> Self {
-        Self { arcs: Vec::new(), adj: vec![Vec::new(); n] }
+        Self { n, edges: Vec::new(), arcs: Vec::new(), start: Vec::new(), pos: Vec::new() }
     }
 
     fn add(&mut self, a: usize, b: usize, cap: i64, cost: Cost) -> usize {
-        let k = self.arcs.len();
-        self.arcs.push(Arc { to: b, cap, cost });
-        self.arcs.push(Arc { to: a, cap: 0, cost: sub(ZERO, cost) });
-        self.adj[a].push(k);
-        self.adj[b].push(k + 1);
-        k
+        self.edges.push((a as u32, b as u32, cap, cost));
+        self.edges.len() - 1
     }
 
-    fn flow(&self, k: usize) -> i64 {
-        self.arcs[k ^ 1].cap
+    fn finalize(&mut self) {
+        let mut start = vec![0usize; self.n + 1];
+        for &(a, b, ..) in &self.edges {
+            start[a as usize + 1] += 1;
+            start[b as usize + 1] += 1;
+        }
+        for u in 0..self.n {
+            start[u + 1] += start[u];
+        }
+        let mut cur = start.clone();
+        let mut arcs: Vec<Arc> = (0..2 * self.edges.len()).map(|_| Arc { to: 0, rev: 0, cap: 0, cost: ZERO }).collect();
+        self.pos = Vec::with_capacity(self.edges.len());
+        for &(a, b, cap, cost) in &self.edges {
+            let (fa, ra) = (cur[a as usize], cur[b as usize]);
+            cur[a as usize] += 1;
+            cur[b as usize] += 1;
+            arcs[fa] = Arc { to: b, rev: ra as u32, cap, cost };
+            arcs[ra] = Arc { to: a, rev: fa as u32, cap: 0, cost: sub(ZERO, cost) };
+            self.pos.push(fa);
+        }
+        self.arcs = arcs;
+        self.start = start;
+    }
+
+    fn flow(&self, e: usize) -> i64 {
+        self.arcs[self.arcs[self.pos[e]].rev as usize].cap
     }
 
     /// Primal-dual min-cost max-flow: Dijkstra on reduced costs, then push along
     /// all zero-reduced-cost paths before the next Dijkstra.
     fn min_cost_max_flow(&mut self, s: usize, t: usize) {
-        let n = self.adj.len();
+        self.finalize();
+        let n = self.n;
         let mut pot = vec![ZERO; n];
         let mut dist = vec![INF; n];
         let mut seen = vec![false; n];
         let mut next = vec![0usize; n];
+        let mut heap = BinaryHeap::new();
         loop {
             dist.fill(INF);
             dist[s] = ZERO;
-            let mut heap = BinaryHeap::new();
-            heap.push(Reverse((ZERO, s)));
+            heap.clear();
+            heap.push(Reverse((ZERO, s as u32)));
             while let Some(Reverse((d, u))) = heap.pop() {
+                let u = u as usize;
                 if d > dist[u] {
                     continue;
                 }
-                for &k in &self.adj[u] {
-                    let a = &self.arcs[k];
+                // Nodes not settled yet are at least dist[t] away, which is all
+                // the potential update below uses for them: stop at t.
+                if u == t {
+                    break;
+                }
+                let pu = add(d, pot[u]);
+                for a in &self.arcs[self.start[u]..self.start[u + 1]] {
                     if a.cap <= 0 {
                         continue;
                     }
-                    let nd = add(d, sub(add(a.cost, pot[u]), pot[a.to]));
-                    if nd < dist[a.to] {
-                        dist[a.to] = nd;
+                    let to = a.to as usize;
+                    let nd = sub(add(a.cost, pu), pot[to]);
+                    if nd < dist[to] {
+                        dist[to] = nd;
                         heap.push(Reverse((nd, a.to)));
                     }
                 }
@@ -88,7 +126,7 @@ impl Net {
             }
             loop {
                 seen.fill(false);
-                next.fill(0);
+                next.copy_from_slice(&self.start[..n]);
                 let pushed = self.push(s, t, i64::MAX, &pot, &mut seen, &mut next);
                 if pushed == 0 {
                     break;
@@ -103,14 +141,16 @@ impl Net {
         }
         seen[u] = true;
         let mut left = limit;
-        while next[u] < self.adj[u].len() && left > 0 {
-            let k = self.adj[u][next[u]];
-            let (to, cap, cost) = (self.arcs[k].to, self.arcs[k].cap, self.arcs[k].cost);
+        let end = self.start[u + 1];
+        while next[u] < end && left > 0 {
+            let k = next[u];
+            let (to, cap, cost) = (self.arcs[k].to as usize, self.arcs[k].cap, self.arcs[k].cost);
             if cap > 0 && !seen[to] && sub(add(cost, pot[u]), pot[to]) == ZERO {
                 let d = self.push(to, t, left.min(cap), pot, seen, next);
                 if d > 0 {
                     self.arcs[k].cap -= d;
-                    self.arcs[k ^ 1].cap += d;
+                    let r = self.arcs[k].rev as usize;
+                    self.arcs[r].cap += d;
                     left -= d;
                     continue;
                 }

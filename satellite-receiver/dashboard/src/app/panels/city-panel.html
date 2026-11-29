@@ -1,0 +1,117 @@
+<section>
+  <div class="state"><span class="dot"></span>FLOOD RESPONSE</div>
+  <label class="lbl" for="city">City</label>
+  <div class="city-row">
+    <select id="city" class="input" (change)="onCity($any($event.target).value)">
+      @for (c of store.cities(); track c.slug) {
+        <option [value]="c.slug" [selected]="c.slug === store.selectedSlug()">
+          {{ c.name }} ({{ c.country }}){{ c.status?.evacuation_ready ? ' ✓' : c.status?.preparing ? ' …' : '' }}
+        </option>
+      }
+    </select>
+    <button class="btn icon" title="Refresh city status (one request)" [disabled]="store.citiesLoading()"
+            (click)="store.loadCities()">↻</button>
+  </div>
+  @if (store.citiesError(); as e) {
+    <p class="err">{{ e }}</p>
+  }
+</section>
+
+@if (store.status(); as s) {
+  <hr class="rule">
+  <section>
+    <div class="sec-head">
+      <span class="lbl">Data</span>
+      @if (s.evacuation_ready) {
+        <span class="pill ok">ready</span>
+      } @else if (s.preparing) {
+        <span class="pill busy">preparing</span>
+      } @else {
+        <span class="pill">not prepared</span>
+      }
+    </div>
+    <ul class="layers">
+      @for (l of layers(); track l.label) {
+        <li [class.ok]="l.ok"><span class="mark">{{ l.ok ? '●' : '○' }}</span>{{ l.label }}<span class="mono">{{ l.detail }}</span></li>
+      }
+    </ul>
+    @if (!s.evacuation_ready) {
+      @if (s.preparing) {
+        <p class="note">The server is building this city's inputs. Status refreshes every 20 s while this tab is visible.
+          The first OSM download can take 30–60 min.</p>
+      } @else {
+        <button class="btn wide" (click)="store.prepare()">
+          {{ allCached() ? 'Load detector inputs (no downloads)' : 'Prepare city data' }}
+        </button>
+        @if (cdseMissing()) {
+          <p class="note warn">Downloads {{ cdseMissing() }} Copernicus layer(s) from CDSE (uses the request quota) plus OSM data.</p>
+        } @else if (!allCached()) {
+          <p class="note">Copernicus layers are cached; only OSM data is downloaded.</p>
+        }
+      }
+    }
+    @if (s.last_error) {
+      <p class="err">Last preparation failed: {{ s.last_error }}</p>
+    }
+    @if (store.prepareError(); as e) {
+      <p class="err">{{ e }}</p>
+    }
+  </section>
+
+  <hr class="rule">
+
+  <section class="form">
+    <span class="lbl">Scenario</span>
+    <div class="seg" role="group" aria-label="Mode">
+      <button [class.on]="store.mode() === 'respond'" (click)="store.mode.set('respond'); store.saveParams()"
+              title="Flood projection: river + N m (synthetic flood over HAND)">Respond</button>
+      <button [class.on]="store.mode() === 'plan'" (click)="store.mode.set('plan'); store.saveParams()"
+              title="Before a flood: choose sites on high ground">Plan</button>
+    </div>
+    <label class="field">
+      <span>Modules available</span>
+      <input class="input num" type="number" min="0" max="5000" step="10" [value]="store.modules()"
+             (change)="setModules($any($event.target).value)">
+    </label>
+    <label class="field">
+      <span>District cell</span>
+      <select class="input"
+              (change)="store.districtCellM.set(+$any($event.target).value); store.saveParams()">
+        @for (c of cells; track c) {
+          <option [value]="c" [selected]="c === store.districtCellM()">{{ c }} m</option>
+        }
+      </select>
+    </label>
+    <label class="check">
+      <input type="checkbox" [checked]="store.limitToView()" (change)="store.limitToView.set($any($event.target).checked)">
+      Only the current map view (faster)
+    </label>
+    @if (store.mode() === 'respond') {
+      <p class="note">Flood rise is set on the bar under the map (now +{{ store.riseM().toFixed(1) }} m).</p>
+    }
+    <button class="btn wide primary" [disabled]="computeDisabled()" (click)="store.compute()">{{ computeLabel() }}</button>
+    @if (store.currentRun()?.state === 'failed') {
+      <p class="err">{{ store.currentRun()!.error }}</p>
+    }
+    <p class="note">Identical parameters are never recomputed: results are cached in this tab and on the server.</p>
+  </section>
+
+  @if (store.cityRuns().length) {
+    <hr class="rule">
+    <section>
+      <span class="lbl">Runs for {{ s.name }}</span>
+      <ul class="runs">
+        @for (r of store.cityRuns(); track r.key) {
+          <li [class.sel]="r.key === store.activeKey()" (click)="store.show(r.key)">
+            <span class="r-name">{{ runLabel(r) }}</span>
+            <span class="r-state" [class.bad]="r.state === 'failed'">{{ runState(r) }}</span>
+            @if (r.state === 'failed') {
+              <button class="x" title="Run again" (click)="$event.stopPropagation(); store.recompute(r.key)">↻</button>
+            }
+            <button class="x" title="Forget this run" (click)="$event.stopPropagation(); store.removeRun(r.key)">×</button>
+          </li>
+        }
+      </ul>
+    </section>
+  }
+}

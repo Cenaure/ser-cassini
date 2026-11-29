@@ -10,3 +10,7 @@ __pycache__/
 # population-api (Python)
 /population-api/data
 /population-api/population_map.html
+
+# satellite-receiver
+/satellite-receiver/pipeline/cache
+/satellite-receiver/pipeline/out

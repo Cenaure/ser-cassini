@@ -1,0 +1,23 @@
+<aside id="left" class="panel"><app-city-panel /></aside>
+
+<main id="center">
+  <app-flood-map />
+  <div class="timebar"><app-flood-bar /></div>
+</main>
+
+<aside id="right" class="panel"><app-results-panel /></aside>
+
+<footer id="bottom">
+  <span class="conf"><b>API requests:</b> {{ api.requestCount() }}</span>
+  @if (store.runningCount()) {
+    <span class="conf"><b>Solving:</b> {{ store.runningCount() }} run(s)</span>
+  }
+  @if (provenance(); as p) {
+    <span class="conf"><b>Population:</b> {{ p.population }}</span>
+    <span class="conf"><b>Flood:</b> {{ p.flood }}</span>
+    <span class="conf"><b>Grid:</b> {{ p.grid }} m</span>
+  }
+  @for (l of store.result()?.limitations ?? []; track $index) {
+    <span class="conf">{{ l }}</span>
+  }
+</footer>

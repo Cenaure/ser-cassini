@@ -1,0 +1,21 @@
+@if (store.mode() === 'respond') {
+  <div class="btns">
+    <button class="btn play" [class.on]="store.playing()" [disabled]="!playable()" (click)="toggle()"
+            title="Replay the rises computed so far (no new runs)">{{ store.playing() ? '❚❚ Pause' : '▶ Play' }}</button>
+  </div>
+  <div class="slider-wrap">
+    <div class="ticks">
+      @for (t of ticks(); track t.key) {
+        <div class="tick" [class.done]="t.state === 'done' || t.state === 'stored'" [class.run]="t.state === 'running' || t.state === 'submitting'"
+             [class.bad]="t.state === 'failed'" [title]="'+' + t.rise + ' m: ' + t.state"
+             [style.left]="'calc(7px + ' + t.pos + ' * (100% - 14px))'"></div>
+      }
+    </div>
+    <input type="range" class="slider" [min]="min" [max]="max" [step]="step" [value]="store.riseM()"
+           aria-label="River rise in metres" (input)="onRise($any($event.target).value)">
+  </div>
+  <div class="readout"><div class="k">River rise</div><div class="v">+{{ store.riseM() | number: '1.1-1' }} m</div></div>
+  <div class="readout water"><div class="k">Flooded</div><div class="v">{{ flooded() == null ? '—' : (flooded()! | number: '1.2-2') + ' km²' }}</div></div>
+} @else {
+  <div class="note bar-note">Plan mode: sites are chosen before any flood (on high ground). Switch to <b>Respond</b> to project a flood.</div>
+}

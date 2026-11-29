@@ -1,0 +1,25 @@
+<div #map class="map"></div>
+
+@if (store.activeRun(); as run) {
+  @if (run.state === 'running' || run.state === 'submitting') {
+    <div class="busy">Computing evacuation points… <span class="mono">{{ run.elapsedS ?? 0 }} s</span></div>
+  }
+}
+
+<details class="legend" [open]="legend()" (toggle)="legend.set($any($event.target).open)">
+  <summary>Legend</summary>
+  <div class="body">
+    <div class="row"><span class="sw" style="background:#3ccf91"></span>Station, &lt; 70% full</div>
+    <div class="row"><span class="sw" style="background:#d8b43a"></span>70–95% full</div>
+    <div class="row"><span class="sw" style="background:#ff4438"></span>Full · size = capacity</div>
+    <div class="row"><span class="sw" style="background:#13161a;border:1.5px solid #e8eaed"></span>White ring = new station</div>
+    <div class="row"><span class="sw" style="background:#6b7178"></span>District served in time</div>
+    <div class="row"><span class="sw" style="background:#e8833a"></span>District partly late (&gt; t₀)</div>
+    <div class="row"><span class="sw" style="background:#ff4438;opacity:.75"></span>District with unserved people</div>
+    @if (store.result(); as r) {
+      @for (e of floodLegend(r.flood_raster.legend); track e[0]) {
+        <div class="row"><span class="sw sq" [style.background]="e[1]"></span>{{ e[0] }}</div>
+      }
+    }
+  </div>
+</details>

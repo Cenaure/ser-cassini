@@ -1,25 +1,61 @@
-<div #map class="map"></div>
+<div #map class="map" [class.computing]="busy()"></div>
 
-@if (store.activeRun(); as run) {
-  @if (run.state === 'running' || run.state === 'submitting') {
-    <div class="busy">Computing evacuation points… <span class="mono">{{ run.elapsedS ?? 0 }} s</span></div>
+<!-- Map pulse while a prediction or an evacuation run is computing -->
+<div class="pulse" [class.on]="busy()" aria-live="polite">
+  <div class="pulse-veil"></div>
+  <div class="pulse-stage">
+    <svg class="pulse-ring" viewBox="0 0 200 200" aria-hidden="true">
+      <circle class="ripple" cx="100" cy="100" r="78" />
+      <circle class="track" cx="100" cy="100" r="78" />
+      <circle class="track inner" cx="100" cy="100" r="64" />
+      <g class="spinner"><circle class="arc" cx="100" cy="100" r="78" /></g>
+    </svg>
+    <app-logo class="pulse-mark" size="lg" [animated]="!!busy()" />
+  </div>
+  @if (busyShown(); as b) {
+    <div class="pulse-label">
+      <span class="what">{{ b.label }}</span>
+      @if (b.seconds != null) { <span class="sep"></span><span class="mono">{{ b.seconds }} s</span> }
+      <div class="pulse-line"><span></span></div>
+    </div>
   }
-}
+</div>
 
-<details class="legend" [open]="legend()" (toggle)="legend.set($any($event.target).open)">
-  <summary>Legend</summary>
-  <div class="body">
-    <div class="row"><span class="sw" style="background:#3ccf91"></span>Station, &lt; 70% full</div>
-    <div class="row"><span class="sw" style="background:#d8b43a"></span>70–95% full</div>
-    <div class="row"><span class="sw" style="background:#ff4438"></span>Full · size = capacity</div>
-    <div class="row"><span class="sw" style="background:#13161a;border:1.5px solid #e8eaed"></span>White ring = new station</div>
-    <div class="row"><span class="sw" style="background:#6b7178"></span>District served in time</div>
-    <div class="row"><span class="sw" style="background:#e8833a"></span>District partly late (&gt; t₀)</div>
-    <div class="row"><span class="sw" style="background:#ff4438;opacity:.75"></span>District with unserved people</div>
+<div class="legend glass" tabindex="0">
+  <div class="legend-head"><i class="ph ph-stack"></i><span class="lbl">Legend</span></div>
+  <div class="legend-body">
+    @if (store.mode() === 'sites') {
+      <div class="row"><span class="sw" style="background:#3ccf91"></span>Site ≥ 20 m above the river</div>
+      <div class="row"><span class="sw" style="background:#8fd16a"></span>10–20 m above the river</div>
+      <div class="row"><span class="sw" style="background:#d8b43a"></span>Below 10 m · size = capacity</div>
+    } @else {
+      <div class="row"><span class="sw" style="background:#3ccf91"></span>Station, &lt; 70% full</div>
+      <div class="row"><span class="sw" style="background:#d8b43a"></span>70–95% full</div>
+      <div class="row"><span class="sw" style="background:#ff4438"></span>Full · size = capacity</div>
+      <div class="row"><span class="sw" style="background:#16181b;border:2px solid #f1efe9"></span>Light ring = new station</div>
+      <div class="row"><span class="sw" style="background:#6b7178"></span>District served in time</div>
+      <div class="row"><span class="sw" style="background:#e8833a"></span>District partly late (&gt; t₀)</div>
+      <div class="row"><span class="sw" style="background:#ff4438;opacity:.75"></span>District with unserved people</div>
+    }
     @if (store.result(); as r) {
       @for (e of floodLegend(r.flood_raster.legend); track e[0]) {
         <div class="row"><span class="sw sq" [style.background]="e[1]"></span>{{ e[0] }}</div>
       }
+    } @else if (store.frame() && store.timeline(); as t) {
+      @for (d of t.legend.depth_m; track d[0]) {
+        <div class="row"><span class="sw sq" [style.background]="d[1]"></span>Flood depth ≥ {{ d[0] }} m</div>
+      }
+      <div class="row"><span class="sw sq" [style.background]="t.legend.hand_only"></span>Potential flood (HAND only)</div>
+      <div class="row"><span class="sw sq" [style.background]="t.legend.water"></span>Normal river</div>
+      <div class="row note">Depth is a terrain proxy (stage + 0.5 m − corrected ground).</div>
+    } @else if (store.prediction(); as p) {
+      @for (e of floodLegend(p.overlay.legend); track e[0]) {
+        <div class="row"><span class="sw sq" [style.background]="e[1]"></span>{{ e[0] }}</div>
+      }
+      <div class="row note">Uncoloured land is a candidate zone, not certified safe.</div>
+    }
+    @if (store.mode() === 'respond' && store.floodSource() === 'prediction') {
+      <div class="row"><span class="tri" style="border-bottom-color:#f1efe9"></span>Gauge used · gray: not used</div>
     }
   </div>
-</details>
+</div>

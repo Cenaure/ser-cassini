@@ -13,7 +13,10 @@ use tiff::{
     tags::{PhotometricInterpretation, SampleFormat, Tag},
 };
 
-use super::{model::Zone, Prediction};
+use super::{
+    model::{Flood, Zone},
+    Prediction,
+};
 use crate::evac::grid::GridSpec;
 
 pub const ZONE_RGBA: [(Zone, [u8; 4]); 3] =
@@ -45,6 +48,62 @@ pub fn zones_png(p: &Prediction, g: &GridSpec, bbox: [f64; 4], size: (u32, u32))
     }
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    if let Ok(mut wr) = enc.write_header() {
+        let _ = wr.write_image_data(&rgba);
+    }
+    out
+}
+
+/// Working-grid cell of every pixel of the lon/lat overlay (u32::MAX outside), row-major.
+pub fn pixel_cells(g: &GridSpec, bbox: [f64; 4], size: (u32, u32)) -> Vec<u32> {
+    let (w, h) = size;
+    let [x0, y0, x1, y1] = bbox;
+    (0..h)
+        .flat_map(|row| {
+            let lat = y1 - (row as f64 + 0.5) / h as f64 * (y1 - y0);
+            (0..w).map(move |col| (x0 + (col as f64 + 0.5) / w as f64 * (x1 - x0), lat))
+        })
+        .map(|(lon, lat)| g.cell_of(g.to_utm(lon, lat)).map_or(u32::MAX, |i| i as u32))
+        .collect()
+}
+
+/// Flood depth colour (V4 depth proxy, m): light → dark blue, like the manifest legend.
+fn depth_rgba(d: f32) -> [u8; 4] {
+    const STOPS: [(f32, [u8; 4]); 5] =
+        [(0.0, [0xc6, 0xdb, 0xef, 170]), (0.5, [0x6b, 0xae, 0xd6, 190]), (1.5, [0x21, 0x71, 0xb5, 205]), (3.0, [0x08, 0x51, 0x9c, 215]), (5.0, [0x08, 0x30, 0x6b, 225])];
+    let d = if d.is_finite() { d.max(0.0) } else { 0.0 };
+    let j = STOPS.iter().position(|s| d < s.0).unwrap_or(STOPS.len());
+    if j == 0 || j == STOPS.len() {
+        return STOPS[j.min(STOPS.len() - 1)].1;
+    }
+    let ((a, ca), (b, cb)) = (STOPS[j - 1], STOPS[j]);
+    let t = (d - a) / (b - a);
+    std::array::from_fn(|k| (ca[k] as f32 + t * (cb[k] as f32 - ca[k] as f32)).round() as u8)
+}
+
+/// One animation frame: baseline river, V4 coloured by depth, HAND-only cells orange.
+pub fn depth_png(pix: &[u32], size: (u32, u32), baseline: &[bool], fl: &Flood) -> Vec<u8> {
+    let mut rgba = vec![0u8; pix.len() * 4];
+    for (k, &i) in pix.iter().enumerate() {
+        if i == u32::MAX {
+            continue;
+        }
+        let i = i as usize;
+        let c = if baseline[i] {
+            [0x1f, 0x4e, 0x9c, 200]
+        } else if fl.v4[i] {
+            depth_rgba(fl.depth_m[i])
+        } else if fl.hand[i] {
+            [0xfd, 0x8d, 0x3c, 120]
+        } else {
+            continue;
+        };
+        rgba[k * 4..k * 4 + 4].copy_from_slice(&c);
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, size.0, size.1);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     if let Ok(mut wr) = enc.write_header() {

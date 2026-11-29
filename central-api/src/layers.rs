@@ -4,9 +4,10 @@
 //!   terrain_dem.tif / .png    Copernicus DEM            (static, fetched once)
 //!   s1_vv_db.tif, water_mask.tif, water.png   Sentinel-1 (refreshed on new scenes)
 //!   contours_<interval>.geojson   from terrain_dem.tif
-//!   water.geojson                 from water_mask.tif
+//!   water.geojson                 water_osm.json + the S1 water outside it (water_mask.tif)
+//!   water_osm.json, osm_water/    OSM water areas (rivers, lakes, ponds, reservoirs)
 //!   buildings.json                OSM footprints + ground elevation
-//!   osm_tiles/                    raw Overpass responses (resume / refresh source)
+//!   osm_tiles/                    raw Overpass tiles, or pbf.json from the Geofabrik extract (`pbf`)
 //!   walk_ways.json, osm_walk/     OSM walking network (evacuation routing)
 //!   sites_osm.json, osm_sites/    OSM evacuation-site candidates
 //!   population_ghsl.json          GHSL residents per 100 m cell (ReliefGrid)
@@ -155,17 +156,64 @@ pub fn build_contours(cfg: &Config, interval: f64) -> Result<()> {
     write_json(&cfg.path(&contours_file(interval)), &gj)
 }
 
+/// `water.geojson`: the OSM water areas (exact outlines, `source: "osm"`), plus the
+/// Sentinel-1 water outside them (`source: "sentinel-1"`: floods, new or unmapped water,
+/// and false positives such as runways). At 10 m the radar mask breaks up at bridges and
+/// smears banks, so inside OSM water (and 2 px around it) the OSM outline wins.
 pub fn build_water_vectors(cfg: &Config) -> Result<()> {
-    let mask = vector::Grid::read(&cfg.path("water_mask.tif"))?;
+    let aoi = cfg.aoi();
+    let mut mask = vector::Grid::read(&cfg.path("water_mask.tif"))?;
+    let areas: Vec<osm::WaterArea> = match fs::read(cfg.path(osm::WATER_FILE)) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => Vec::new(),
+    };
+    let polys: Vec<&Vec<Vec<[f64; 2]>>> = areas.iter().flat_map(|a| &a.polygons).collect();
+    vector::mask_out(&aoi, &mut mask, &polys, 2);
     // Ignore blobs under 4 px (~1600 m²): mostly speckle and roofs.
-    let gj = vector::water_polygons(&cfg.aoi(), &mask, 4.0)?;
+    let mut gj = vector::water_polygons(&aoi, &mask, 4.0)?;
+    let mid = ((cfg.bbox[1] + cfg.bbox[3]) / 2.0).to_radians();
+    let m2 = |r: &Vec<[f64; 2]>| crate::evac::grid::ring_area(r) * 111_320.0 * mid.cos() * 110_574.0;
+    let mut features: Vec<Value> = areas
+        .iter()
+        .map(|a| {
+            let area: f64 = a.polygons.iter().map(|p| m2(&p[0]) - p[1..].iter().map(m2).sum::<f64>()).sum();
+            json!({
+                "type": "Feature",
+                "properties": { "source": "osm", "osm_type": a.osm_type, "osm_id": a.id, "kind": a.kind,
+                                "name": a.name, "area_m2": area.round() },
+                "geometry": { "type": "MultiPolygon", "coordinates": a.polygons }
+            })
+        })
+        .collect();
+    let s1 = gj["features"].as_array().map_or(0, Vec::len);
+    features.extend(gj["features"].as_array_mut().map(std::mem::take).unwrap_or_default());
+    gj["features"] = Value::Array(features);
+    println!("  water: {} OSM areas + {s1} Sentinel-1 polygons outside them", areas.len());
     write_json(&cfg.path("water.geojson"), &gj)
+}
+
+/// OSM water areas, then `water.geojson` again when the S1 mask is there.
+pub fn fetch_osm_water(cfg: &Config) -> Result<()> {
+    fs::create_dir_all(&cfg.dir)?;
+    let areas = osm::water_areas(cfg.bbox, &cfg.dir)?;
+    fs::write(cfg.path(osm::WATER_FILE), serde_json::to_vec(&areas)?)?;
+    println!("  wrote {} ({} water areas)", cfg.path(osm::WATER_FILE).display(), areas.len());
+    update_meta(
+        cfg,
+        "water_osm",
+        json!({ "source": format!("OpenStreetMap (ODbL) via {}: natural=water, waterway=riverbank|dock, landuse=reservoir|basin", osm::source(cfg.bbox)),
+                "areas": areas.len(), "fetched": now() }),
+    )?;
+    if cfg.path("water_mask.tif").exists() {
+        build_water_vectors(cfg)?;
+    }
+    Ok(())
 }
 
 /// OSM footprints with terrain elevation sampled from the DEM (needs terrain first).
 pub fn fetch_buildings(cfg: &Config) -> Result<()> {
     fs::create_dir_all(&cfg.dir)?;
-    let mut buildings = osm::buildings(cfg.bbox, &cfg.path("osm_tiles"))?;
+    let mut buildings = osm::buildings(cfg.bbox, &cfg.dir)?;
     let aoi = cfg.aoi();
     let dem = vector::Grid::read(&cfg.path("terrain_dem.tif"))?;
     for b in &mut buildings {
@@ -178,7 +226,7 @@ pub fn fetch_buildings(cfg: &Config) -> Result<()> {
     update_meta(
         cfg,
         "buildings",
-        json!({ "source": "OpenStreetMap (ODbL) via Overpass", "count": buildings.len(),
+        json!({ "source": format!("OpenStreetMap (ODbL) via {}", osm::source(cfg.bbox)), "count": buildings.len(),
                 "ground_m": "Copernicus DEM at footprint centroid", "fetched": now() }),
     )
 }
@@ -186,45 +234,40 @@ pub fn fetch_buildings(cfg: &Config) -> Result<()> {
 /// OSM walking network for evacuation routing.
 pub fn fetch_walk_network(cfg: &Config) -> Result<()> {
     fs::create_dir_all(&cfg.dir)?;
-    let ways = osm::walk_ways(cfg.bbox, &cfg.path("osm_walk"))?;
+    let ways = osm::walk_ways(cfg.bbox, &cfg.dir)?;
     fs::write(cfg.path("walk_ways.json"), serde_json::to_vec(&ways)?)?;
     println!("  wrote {} ({} ways)", cfg.path("walk_ways.json").display(), ways.len());
     update_meta(
         cfg,
         "walk_network",
-        json!({ "source": "OpenStreetMap (ODbL) via Overpass, walkable highways", "ways": ways.len(), "fetched": now() }),
+        json!({ "source": format!("OpenStreetMap (ODbL) via {}, walkable highways", osm::source(cfg.bbox)), "ways": ways.len(), "fetched": now() }),
     )
 }
 
 /// OSM evacuation-site candidates (schools, halls, community buildings, parks, pitches).
 pub fn fetch_sites(cfg: &Config) -> Result<()> {
     fs::create_dir_all(&cfg.dir)?;
-    let sites = osm::site_candidates(cfg.bbox, &cfg.path("osm_sites"))?;
+    let sites = osm::site_candidates(cfg.bbox, &cfg.dir)?;
     fs::write(cfg.path("sites_osm.json"), serde_json::to_vec(&sites)?)?;
     println!("  wrote {} ({} candidates)", cfg.path("sites_osm.json").display(), sites.len());
     update_meta(
         cfg,
         "sites",
-        json!({ "source": "OpenStreetMap (ODbL) via Overpass: amenity/leisure/building tags", "count": sites.len(), "fetched": now() }),
+        json!({ "source": format!("OpenStreetMap (ODbL) via {}: amenity/leisure/building tags", osm::source(cfg.bbox)), "count": sites.len(), "fetched": now() }),
     )
 }
-
-/// Margin around the AOI for river centerlines (°): the flood model needs the
-/// reach just upstream and downstream of the city too.
-const RIVER_MARGIN_DEG: f64 = 0.05;
 
 /// OSM river centerlines for the flood prediction (`predict`).
 pub fn fetch_rivers(cfg: &Config) -> Result<()> {
     fs::create_dir_all(&cfg.dir)?;
-    let [x0, y0, x1, y1] = cfg.bbox;
-    let m = RIVER_MARGIN_DEG;
-    let rivers = osm::rivers([x0 - m, y0 - m, x1 + m, y1 + m], &cfg.path("osm_rivers_raw.json"))?;
+    let m = osm::RIVER_MARGIN_DEG;
+    let rivers = osm::rivers(cfg.bbox, &cfg.dir)?;
     fs::write(cfg.path("rivers_osm.json"), serde_json::to_vec(&rivers)?)?;
     println!("  wrote {} ({} river ways)", cfg.path("rivers_osm.json").display(), rivers.len());
     update_meta(
         cfg,
         "rivers",
-        json!({ "source": "OpenStreetMap (ODbL) via Overpass: waterway=river", "ways": rivers.len(),
+        json!({ "source": format!("OpenStreetMap (ODbL) via {}: waterway=river", osm::source(cfg.bbox)), "ways": rivers.len(),
                 "margin_deg": m, "fetched": now() }),
     )
 }

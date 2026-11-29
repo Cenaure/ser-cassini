@@ -2,7 +2,17 @@ import { HttpClient, HttpResponse } from '@angular/common/http';
 import { Injectable, InjectionToken, inject, signal } from '@angular/core';
 import { Observable, defer } from 'rxjs';
 
-import { CitiesResponse, CityStatus, EvacRequest, EvacResult, JobRunning } from './types';
+import {
+  CitiesResponse,
+  CityStatus,
+  EvacRequest,
+  EvacResult,
+  GaugesResponse,
+  JobRunning,
+  PredictionRequest,
+  PredictionResult,
+  SiteCatalogue,
+} from './types';
 
 /** Origin of central-api; '' = same origin (the dev server proxies /api to :8080). */
 export const API_BASE = new InjectionToken<string>('API_BASE', { factory: () => '' });
@@ -53,7 +63,22 @@ export class ApiService {
     );
   }
 
-  /** Sentinel-1 water polygons; only call when the city's `layers.water` is true (else it downloads). */
+  /** Usable evacuation sites of a prepared city (no solve; call only when `evacuation_ready`). */
+  sites(city: string): Observable<SiteCatalogue> {
+    return this.count(this.http.get<SiteCatalogue>(this.url('/api/evacuation/sites'), { params: { city } }));
+  }
+
+  /** Live river gauges in and around the city (ČHMÚ / PEGELONLINE through the API; no CDSE). */
+  gauges(city: string): Observable<GaugesResponse> {
+    return this.count(this.http.get<GaugesResponse>(this.url('/api/prediction/gauges'), { params: { city } }));
+  }
+
+  /** Runs the V4/V5 flood prediction on the server (seconds; reads cached terrain, no CDSE). */
+  predict(city: string, body: PredictionRequest): Observable<PredictionResult> {
+    return this.count(this.http.post<PredictionResult>(this.url('/api/prediction'), body, { params: { city } }));
+  }
+
+  /** Water polygons (`source`: osm | sentinel-1); only call when the city's `layers.water` is true (else it downloads). */
   water(city: string): Observable<GeoJSON.FeatureCollection> {
     return this.count(this.http.get<GeoJSON.FeatureCollection>(this.url('/api/layers/water'), { params: { city } }));
   }

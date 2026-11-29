@@ -1,17 +1,54 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
+import { DestroyRef, Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
 
 import { ApiService } from '../api/api.service';
-import { Bbox, CityPreset, CityStatus, EvacRequest, EvacResult, JobRunning, Mode, NotReady } from '../api/types';
+import {
+  Bbox,
+  CityPreset,
+  CityStatus,
+  EvacRequest,
+  EvacResult,
+  GaugesResponse,
+  JobRunning,
+  Mode,
+  NotReady,
+  PredictionRequest,
+  PredictionResult,
+  ScenarioType,
+  SiteCatalogue,
+  ViewMode,
+} from '../api/types';
+
+/** Where a flood projection's flood comes from. */
+export type FloodSource = 'prediction' | 'rise';
+
+/** The prediction an evacuation run optimises against (its replay request: prescribed stages). */
+export interface RunPrediction {
+  /** Signature of the stages, part of the run key. */
+  sig: string;
+  label: string;
+  request: PredictionRequest;
+}
+
+export interface PredictionState {
+  state: 'loading' | 'done' | 'failed';
+  result?: PredictionResult;
+  error?: string;
+}
 
 /** What a run is computed from. Two runs with equal params are the same run. */
 export interface RunParams {
   city: string;
   mode: Mode;
   modules: number;
-  /** Synthetic flood: river + riseM metres (respond only). */
+  /** At most this many new stations; null = no limit. */
+  maxStations: number | null;
+  /** Synthetic flood: river + riseM metres (respond only); null for a predicted flood. */
   riseM: number | null;
+  /** Missing in runs saved before predictions existed (= 'rise'). */
+  source?: FloodSource;
+  prediction?: RunPrediction | null;
   districtCellM: number;
   aoi: Bbox | null;
 }
@@ -35,14 +72,34 @@ const HIDDEN_POLL_MS = 30_000;
 const MAX_RUNS = 30;
 const STORE_KEY = 'flood-dashboard.v1';
 
+export const WHAT_IF_MAX = 8;
+
+export const SCENARIOS: { type: ScenarioType | 'custom'; label: string; title: string }[] = [
+  { type: 'live', label: 'Now', title: 'Latest gauge readings' },
+  { type: 'live_trend', label: 'Trend', title: 'Latest reading + its 30-min trend, extrapolated (rising only)' },
+  { type: 'external_forecast', label: 'Forecast', title: 'Highest of the latest reading and the provider forecast (ČHMÚ H_F) within the horizon' },
+  { type: 'rainfall', label: 'Rain', title: 'Catchment rain (past 3 days + forecast, Open-Meteo) → runoff → river stage, plus an optional what-if storm' },
+  { type: 'custom', label: 'Custom', title: 'Your own stage per gauge (what-if, historical replay)' },
+];
+
+/** Short stable hash for run keys. */
+function hash(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36);
+}
+
 export const RISE_MIN = 0.5;
 export const RISE_MAX = 8;
 export const RISE_STEP = 0.5;
 
 export function runKey(p: RunParams): string {
   const aoi = p.aoi ? p.aoi.map(v => v.toFixed(3)).join(',') : 'city';
-  const rise = p.mode === 'respond' ? (p.riseM ?? 0).toFixed(1) : '-';
-  return [p.city, p.mode, p.modules, rise, p.districtCellM, aoi].join('|');
+  const rise =
+    p.mode !== 'respond' ? '-' : p.source === 'prediction' ? `pred:${p.prediction?.sig ?? 'none'}` : (p.riseM ?? 0).toFixed(1);
+  const key = [p.city, p.mode, p.modules, rise, p.districtCellM, aoi];
+  if (p.maxStations != null) key.push(`s${p.maxStations}`);
+  return key.join('|');
 }
 
 /** Same scenario except the flood rise: runs that make up one flood projection series. */
@@ -71,9 +128,33 @@ export class DashboardStore {
   readonly selectedSlug = signal<string | null>(null);
 
   // run parameters
-  readonly mode = signal<Mode>('respond');
+  /** 'sites': the city's evacuation sites; 'respond': flood projection runs (routes, assignments). */
+  readonly mode = signal<ViewMode>('sites');
   readonly modules = signal(50);
+  readonly maxStations = signal<number | null>(null);
   readonly riseM = signal(3);
+  /** Flood projection source: gauge prediction (V4/V5) or the synthetic river + N m. */
+  readonly floodSource = signal<FloodSource>('prediction');
+  readonly scenario = signal<ScenarioType | 'custom'>('live_trend');
+  readonly horizonMin = signal(60);
+  /** What-if offset added to every gauge's scenario stage, m. */
+  readonly whatIfM = signal(0);
+  /** Rainfall scenario: multiplier on the forecast rain. */
+  readonly rainScale = signal(1);
+  /** Rainfall scenario: what-if storm, catchment-mean mm over `rainHours` from now. */
+  readonly rainExtraMm = signal(0);
+  readonly rainHours = signal(24);
+  /** SCS curve number: wet soil ≈ 85, dry ≈ 60. */
+  readonly curveNumber = signal(75);
+  /** Animation frame shown instead of the zones (null = the zones of the whole scenario). */
+  readonly frameIndex = signal<number | null>(null);
+  readonly framePlaying = signal(false);
+  /** Custom stage per station_id (m above gauge zero). */
+  readonly customStages = signal<Record<string, number>>({});
+  /** Live gauges per city (ČHMÚ / PEGELONLINE via the API). */
+  readonly gauges = signal<Record<string, GaugesResponse | 'loading' | { error: string }>>({});
+  /** Latest prediction per city. */
+  readonly predictions = signal<Record<string, PredictionState>>({});
   readonly districtCellM = signal(200);
   readonly limitToView = signal(false);
   /** Current map view, set by the map. */
@@ -86,21 +167,68 @@ export class DashboardStore {
   readonly selectedStation = signal<string | null>(null);
 
   readonly water = signal<Record<string, GeoJSON.FeatureCollection | 'loading' | 'error'>>({});
+  /** Site catalogue per city, fetched once (cheap: no solve, no downloads). */
+  readonly catalogues = signal<Record<string, SiteCatalogue | 'loading' | { error: string }>>({});
+  readonly catalogueState = computed(() => {
+    const slug = this.selectedSlug();
+    return slug ? this.catalogues()[slug] : undefined;
+  });
+  readonly catalogue = computed(() => {
+    const c = this.catalogueState();
+    return c && c !== 'loading' && 'sites' in c ? c : null;
+  });
   readonly prepareError = signal<string | null>(null);
 
   readonly city = computed(() => this.cities().find(c => c.slug === this.selectedSlug()) ?? null);
   readonly status = computed<CityStatus | null>(() => this.city()?.status ?? null);
   readonly ready = computed(() => !!this.status()?.evacuation_ready);
 
+  readonly gaugeState = computed(() => {
+    const slug = this.selectedSlug();
+    return slug ? this.gauges()[slug] : undefined;
+  });
+  readonly liveGauges = computed(() => {
+    const g = this.gaugeState();
+    return g && g !== 'loading' && 'gauges' in g ? g.gauges : [];
+  });
+  readonly predictionState = computed(() => {
+    const slug = this.selectedSlug();
+    return slug ? (this.predictions()[slug] ?? null) : null;
+  });
+  /** The prediction shown in the flood projection view (gauge source only). */
+  readonly prediction = computed(() =>
+    this.mode() === 'respond' && this.floodSource() === 'prediction' ? (this.predictionState()?.result ?? null) : null,
+  );
+
+  readonly timeline = computed(() => {
+    const t = this.prediction()?.timeline;
+    return t && t.frames.length > 1 ? t : null;
+  });
+  readonly frame = computed(() => {
+    const t = this.timeline();
+    const k = this.frameIndex();
+    return t && k != null ? (t.frames[k] ?? null) : null;
+  });
+  /** The gauge the timeline readouts follow: the usable one with the largest catchment, else the first usable. */
+  readonly mainGauge = computed(() => {
+    const used = (this.prediction()?.gauges ?? []).filter(g => g.usable);
+    return [...used].sort((a, b) => (b.rain?.catchment_km2 ?? 0) - (a.rain?.catchment_km2 ?? 0) || (b.series?.length ?? 0) - (a.series?.length ?? 0))[0] ?? null;
+  });
+
   readonly params = computed<RunParams | null>(() => {
     const c = this.city();
     if (!c) return null;
     const aoi = this.limitToView() ? clampBbox(this.viewBounds(), c.bbox) : null;
+    const source = this.floodSource();
+    const pred = source === 'prediction' ? this.prediction() : null;
     return {
       city: c.slug,
-      mode: this.mode(),
+      mode: 'respond',
       modules: this.modules(),
-      riseM: this.mode() === 'respond' ? this.riseM() : null,
+      maxStations: this.maxStations(),
+      riseM: source === 'rise' ? this.riseM() : null,
+      source,
+      prediction: pred ? runPrediction(pred) : null,
       districtCellM: this.districtCellM(),
       aoi,
     };
@@ -114,7 +242,8 @@ export class DashboardStore {
     const k = this.activeKey();
     return k ? (this.runs()[k] ?? null) : null;
   });
-  readonly result = computed(() => this.activeRun()?.result ?? null);
+  /** The run shown on the map and in the panels (only in the respond view). */
+  readonly result = computed(() => (this.mode() === 'respond' ? (this.activeRun()?.result ?? null) : null));
   readonly cityRuns = computed(() =>
     Object.values(this.runs())
       .filter(r => r.params.city === this.selectedSlug())
@@ -126,10 +255,10 @@ export class DashboardStore {
   /** Finished runs of the current scenario at each rise, for the flood projection bar. */
   readonly series = computed(() => {
     const p = this.params();
-    if (!p || p.mode !== 'respond') return [];
+    if (!p || p.mode !== 'respond' || p.source === 'prediction') return [];
     const sk = seriesKey(p);
     return Object.values(this.runs())
-      .filter(r => r.params.mode === 'respond' && seriesKey(r.params) === sk)
+      .filter(r => r.params.mode === 'respond' && r.params.source !== 'prediction' && seriesKey(r.params) === sk)
       .sort((a, b) => (a.params.riseM ?? 0) - (b.params.riseM ?? 0));
   });
 
@@ -148,6 +277,137 @@ export class DashboardStore {
       if (!document.hidden && this.anyPreparing() && !this.cityTimer) this.scheduleCityPoll(0);
     });
     void this.loadCities();
+    // The sites view needs the catalogue; only for prepared cities (else the server would start preparing).
+    effect(() => {
+      if (this.mode() === 'sites' && this.ready()) untracked(() => void this.loadCatalogue());
+    });
+    // Gauges are fetched once per city when the prediction source is shown (no CDSE involved).
+    effect(() => {
+      if (this.mode() === 'respond' && this.floodSource() === 'prediction' && this.selectedSlug())
+        untracked(() => void this.loadGauges());
+    });
+  }
+
+  // ---------------- flood prediction ----------------
+
+  async loadGauges(force = false): Promise<void> {
+    const slug = this.selectedSlug();
+    if (!slug) return;
+    const cur = this.gauges()[slug];
+    if (cur && !force && (cur === 'loading' || 'gauges' in cur)) return;
+    this.gauges.update(m => ({ ...m, [slug]: 'loading' }));
+    try {
+      const g = await firstValueFrom(this.api.gauges(slug));
+      this.gauges.update(m => ({ ...m, [slug]: g }));
+      // Custom stages start from the latest readings.
+      this.customStages.update(cs => {
+        const out = { ...cs };
+        for (const x of g.gauges) if (out[x.station_id] == null && x.latest_stage_m != null) out[x.station_id] = x.latest_stage_m;
+        return out;
+      });
+    } catch (e) {
+      this.gauges.update(m => ({ ...m, [slug]: { error: errorText(e) } }));
+    }
+  }
+
+  setCustomStage(id: string, v: number): void {
+    this.customStages.update(cs => ({ ...cs, [id]: v }));
+  }
+
+  /** The prediction request the controls describe. */
+  predictionRequest(): PredictionRequest {
+    const sc = this.scenario();
+    const req: PredictionRequest = {
+      scenario: {
+        type: sc === 'custom' ? 'prescribed_stage' : sc,
+        horizon_min: this.horizonMin(),
+        what_if_rise_m: this.whatIfM(),
+      },
+      animate: true,
+    };
+    if (sc === 'rainfall') {
+      req.scenario!.rainfall = {
+        scale: this.rainScale(),
+        extra_mm: this.rainExtraMm(),
+        extra_hours: this.rainHours(),
+        curve_number: this.curveNumber(),
+      };
+    }
+    if (sc === 'custom') {
+      const ids = new Set(this.liveGauges().map(g => g.station_id));
+      req.stages = Object.fromEntries(Object.entries(this.customStages()).filter(([id]) => ids.has(id)));
+    }
+    return req;
+  }
+
+  /** Explicit action: runs V4/V5 on the server (a few seconds, no CDSE). */
+  async predict(): Promise<void> {
+    const c = this.city();
+    if (!c?.status?.evacuation_ready) return;
+    const slug = c.slug;
+    this.stopFrames();
+    this.predictions.update(m => ({ ...m, [slug]: { ...m[slug], state: 'loading', error: undefined } }));
+    try {
+      const result = await firstValueFrom(this.api.predict(slug, this.predictionRequest()));
+      this.frameIndex.set(null);
+      this.predictions.update(m => ({ ...m, [slug]: { state: 'done', result } }));
+      // A time-varying scenario plays its animation once.
+      if (this.timeline()) void this.playFrames();
+      // Show the evacuation run for this map if one exists, else the prediction alone.
+      const p = this.params();
+      this.activeKey.set(p && this.runs()[runKey(p)] ? runKey(p) : null);
+    } catch (e) {
+      this.predictions.update(m => ({ ...m, [slug]: { ...m[slug], state: 'failed', error: errorText(e) } }));
+    }
+  }
+
+  // ---------------- prediction animation ----------------
+
+  private preloaded = new Set<string>();
+
+  /** Loads every frame image once (they are swapped in place while playing). */
+  private preloadFrames(): Promise<void> {
+    const t = this.timeline();
+    if (!t) return Promise.resolve();
+    return Promise.all(
+      t.frames
+        .filter(f => !this.preloaded.has(f.url))
+        .map(
+          f =>
+            new Promise<void>(done => {
+              const img = new Image();
+              img.onload = img.onerror = () => done();
+              img.src = this.api.imageUrl(f.url);
+              this.preloaded.add(f.url);
+            }),
+        ),
+    ).then(() => undefined);
+  }
+
+  /** Steps through the frames; from the start when at the end or on the zones view. */
+  async playFrames(stepMs = 650): Promise<void> {
+    const t = this.timeline();
+    if (!t || this.framePlaying()) return;
+    this.framePlaying.set(true);
+    await this.preloadFrames();
+    let k = this.frameIndex();
+    if (k == null || k >= t.frames.length - 1) k = -1;
+    while (this.framePlaying() && this.timeline() === t && ++k < t.frames.length) {
+      this.frameIndex.set(k);
+      await sleep(stepMs);
+    }
+    this.framePlaying.set(false);
+  }
+
+  stopFrames(): void {
+    this.framePlaying.set(false);
+  }
+
+  /** Shows frame k (null = the scenario's zones); stops playback. */
+  showFrame(k: number | null): void {
+    this.stopFrames();
+    void this.preloadFrames();
+    this.frameIndex.set(k);
   }
 
   // ---------------- cities ----------------
@@ -197,6 +457,8 @@ export class DashboardStore {
     if (slug === this.selectedSlug()) return;
     this.selectedSlug.set(slug);
     this.playing.set(false);
+    this.stopFrames();
+    this.frameIndex.set(null);
     this.prepareError.set(null);
     this.selectedStation.set(null);
     const latest = this.cityRuns().find(r => r.state === 'done') ?? this.cityRuns()[0];
@@ -259,8 +521,10 @@ export class DashboardStore {
   }
 
   private applyParams(p: RunParams): void {
-    this.mode.set(p.mode);
+    this.mode.set('respond');
+    this.floodSource.set(p.source ?? 'rise');
     this.modules.set(p.modules);
+    this.maxStations.set(p.maxStations ?? null);
     if (p.riseM != null) this.riseM.set(p.riseM);
     this.districtCellM.set(p.districtCellM);
     if (!p.aoi) this.limitToView.set(false);
@@ -275,7 +539,13 @@ export class DashboardStore {
     const body: EvacRequest = {
       config: { mode: p.mode, modules_available: p.modules, district_cell_m: p.districtCellM },
     };
-    if (p.mode === 'respond') body.flood = { synthetic_rise_m: p.riseM ?? 0 };
+    if (p.maxStations != null) body.config.max_new_stations = p.maxStations;
+    if (p.mode === 'respond') {
+      if (p.source === 'prediction') {
+        if (!p.prediction) return this.fail(key, new Error('Predict the flood first'));
+        body.flood = { prediction: p.prediction.request };
+      } else body.flood = { synthetic_rise_m: p.riseM ?? 0 };
+    }
     if (p.aoi) body.aoi = p.aoi;
     try {
       const res = await firstValueFrom(this.api.submitEvacuation(p.city, body));
@@ -381,6 +651,20 @@ export class DashboardStore {
   // ---------------- static layers ----------------
 
   /** Water polygons, once per city. Never triggers a download: requires `layers.water`. */
+  async loadCatalogue(force = false): Promise<void> {
+    const c = this.city();
+    if (!c?.status?.evacuation_ready) return;
+    const cur = this.catalogues()[c.slug];
+    if (cur && !force && (cur === 'loading' || 'sites' in cur)) return;
+    this.catalogues.update(m => ({ ...m, [c.slug]: 'loading' }));
+    try {
+      const cat = await firstValueFrom(this.api.sites(c.slug));
+      this.catalogues.update(m => ({ ...m, [c.slug]: cat }));
+    } catch (e) {
+      this.catalogues.update(m => ({ ...m, [c.slug]: { error: errorText(e) } }));
+    }
+  }
+
   async loadWater(): Promise<void> {
     const c = this.city();
     if (!c?.status?.layers.water || this.water()[c.slug]) return;
@@ -404,7 +688,17 @@ export class DashboardStore {
         STORE_KEY,
         JSON.stringify({
           city: this.selectedSlug(),
-          params: { mode: this.mode(), modules: this.modules(), riseM: this.riseM(), cell: this.districtCellM() },
+          params: {
+            mode: this.mode(),
+            modules: this.modules(),
+            maxStations: this.maxStations(),
+            riseM: this.riseM(),
+            cell: this.districtCellM(),
+            source: this.floodSource(),
+            scenario: this.scenario(),
+            horizon: this.horizonMin(),
+            rain: { scale: this.rainScale(), extraMm: this.rainExtraMm(), hours: this.rainHours(), cn: this.curveNumber() },
+          },
           runs,
         }),
       );
@@ -419,13 +713,25 @@ export class DashboardStore {
       if (!raw) return;
       const s = JSON.parse(raw);
       if (s.params) {
-        this.mode.set(s.params.mode === 'plan' ? 'plan' : 'respond');
+        this.mode.set(s.params.mode === 'respond' ? 'respond' : 'sites');
         this.modules.set(+s.params.modules || 50);
+        this.maxStations.set(s.params.maxStations > 0 ? +s.params.maxStations : null);
         this.riseM.set(+s.params.riseM || 3);
         this.districtCellM.set(+s.params.cell || 200);
+        if (s.params.source === 'rise' || s.params.source === 'prediction') this.floodSource.set(s.params.source);
+        if (SCENARIOS.some(x => x.type === s.params.scenario)) this.scenario.set(s.params.scenario);
+        if (+s.params.horizon > 0) this.horizonMin.set(+s.params.horizon);
+        const rain = s.params.rain;
+        if (rain) {
+          if (+rain.scale >= 0) this.rainScale.set(+rain.scale);
+          if (+rain.extraMm >= 0) this.rainExtraMm.set(+rain.extraMm);
+          if (+rain.hours >= 1) this.rainHours.set(+rain.hours);
+          if (+rain.cn >= 30 && +rain.cn <= 98) this.curveNumber.set(+rain.cn);
+        }
       }
       const runs: Record<string, Run> = {};
-      for (const r of s.runs ?? []) runs[r.key] = { ...r, state: 'stored' };
+      // Plan runs are gone from the dashboard (the sites view replaced them).
+      for (const r of s.runs ?? []) if (r.params?.mode === 'respond') runs[r.key] = { ...r, state: 'stored' };
       this.runs.set(runs);
       if (s.city) {
         this.selectedSlug.set(s.city);
@@ -446,6 +752,19 @@ export class DashboardStore {
   saveParams(): void {
     this.persist();
   }
+}
+
+function fmtStage(v: number | null): string {
+  return v == null ? '?' : v.toFixed(2);
+}
+
+/** Run identity of a prediction: the prescribed stages of its replay request. */
+function runPrediction(p: PredictionResult): RunPrediction {
+  const used = p.gauges.filter(g => g.usable);
+  const sig = hash(used.map(g => `${g.station_id}=${fmtStage(g.stage_m)}`).join(';'));
+  const main = used[0];
+  const label = main ? `${main.name ?? main.station_id} ${fmtStage(main.stage_m)} m${used.length > 1 ? ` +${used.length - 1}` : ''}` : 'no gauge';
+  return { sig, label, request: p.replay_request };
 }
 
 function clampBbox(view: Bbox | null, city: Bbox): Bbox | null {

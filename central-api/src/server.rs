@@ -190,6 +190,10 @@ async fn ensure_terrain(c: &City) -> Result<()> {
 
 async fn ensure_water(c: &City) -> Result<()> {
     ensure(c, &c.water, "water.png", layers::fetch_water).await?;
+    // Without OSM water areas the layer is the Sentinel-1 mask alone.
+    if let Err(e) = ensure(c, &c.water, osm::WATER_FILE, layers::fetch_osm_water).await {
+        eprintln!("[{}] OSM water areas failed: {e:#}", c.slug);
+    }
     ensure(c, &c.water, "water.geojson", layers::build_water_vectors).await
 }
 
@@ -260,12 +264,8 @@ fn start_prepare(c: Arc<City>) {
     });
 }
 
-fn tile_progress(c: &City, dir: &str) -> String {
-    let n = osm::tiles_for(c.cfg.bbox);
-    let done = std::fs::read_dir(c.cfg.path(dir))
-        .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count())
-        .unwrap_or(0);
-    format!("{done}/{} tiles", n * n)
+fn tile_progress(c: &City, layer: osm::Layer) -> String {
+    osm::progress(c.cfg.bbox, &c.cfg.dir, layer)
 }
 
 /// Which inputs exist for a city.
@@ -281,9 +281,9 @@ async fn readiness(c: &City) -> Value {
         "layers": {
             "terrain": has("terrain_dem.png"),
             "water": has("water.geojson"),
-            "buildings": if has("buildings.json") { json!(true) } else { json!(tile_progress(c, "osm_tiles")) },
-            "walk_network": if has("walk_ways.json") { json!(true) } else { json!(tile_progress(c, "osm_walk")) },
-            "sites": if has("sites_osm.json") { json!(true) } else { json!(tile_progress(c, "osm_sites")) },
+            "buildings": if has("buildings.json") { json!(true) } else { json!(tile_progress(c, osm::Layer::Buildings)) },
+            "walk_network": if has("walk_ways.json") { json!(true) } else { json!(tile_progress(c, osm::Layer::Walk)) },
+            "sites": if has("sites_osm.json") { json!(true) } else { json!(tile_progress(c, osm::Layer::Sites)) },
             "population": if has("population_ghsl.json") { json!("ghsl") } else if reliefgrid::url().is_some() { json!(false) } else { json!("osm_estimate") },
             "rivers": has(predict::RIVERS_FILE),
             "gedtm30": has("gedtm30.tif") || std::env::var("GEDTM30_PATH").is_ok(),
@@ -340,7 +340,7 @@ async fn buildings_layer(
     if c.buildings.read().await.is_none() && !c.cfg.path("buildings.json").exists() && c.buildings_lock.try_lock().is_err() {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "error": format!("buildings still downloading from OpenStreetMap ({})", tile_progress(&c, "osm_tiles")) }),
+            json!({ "error": format!("buildings still downloading from OpenStreetMap ({})", tile_progress(&c, osm::Layer::Buildings)) }),
         ));
     }
     let all = buildings(&c).await?;
@@ -433,25 +433,30 @@ async fn refresh(
         "buildings" => {
             ensure_terrain(&c).await?;
             let _g = c.buildings_lock.lock().await;
-            let _ = std::fs::remove_dir_all(c.cfg.path("osm_tiles"));
+            let _ = std::fs::remove_dir_all(c.cfg.path(osm::Layer::Buildings.tile_dir()));
             blocking(&c.cfg, layers::fetch_buildings).await?;
             *c.buildings.write().await = None;
         }
         "walk" => {
             let _g = c.walk.lock().await;
-            let _ = std::fs::remove_dir_all(c.cfg.path("osm_walk"));
+            let _ = std::fs::remove_dir_all(c.cfg.path(osm::Layer::Walk.tile_dir()));
             blocking(&c.cfg, layers::fetch_walk_network).await?;
         }
         "sites" => {
             let _g = c.sites.lock().await;
-            let _ = std::fs::remove_dir_all(c.cfg.path("osm_sites"));
+            let _ = std::fs::remove_dir_all(c.cfg.path(osm::Layer::Sites.tile_dir()));
             blocking(&c.cfg, layers::fetch_sites).await?;
+        }
+        "water_osm" => {
+            let _g = c.water.lock().await;
+            let _ = std::fs::remove_dir_all(c.cfg.path(osm::Layer::Water.tile_dir()));
+            blocking(&c.cfg, layers::fetch_osm_water).await?;
         }
         "population" => {
             let _g = c.population.lock().await;
             blocking(&c.cfg, layers::fetch_population).await?;
         }
-        other => return Err(bad_request(format!("unknown layer {other}; use water|terrain|buildings|walk|sites|population"))),
+        other => return Err(bad_request(format!("unknown layer {other}; use water|water_osm|terrain|buildings|walk|sites|population"))),
     }
     // The detector's static inputs derive from every layer: rebuild them if loaded.
     if c.evac.read().await.is_some() {
@@ -846,6 +851,12 @@ async fn prediction_post(State(app): State<Shared>, Query(q): Query<PredictQuery
         "bounds": base.bbox,
         "legend": { "high_risk": "#d7301f", "potential_flood": "#fd8d3c", "unknown": "#9a9a9a", "water": "#1f4e9c", "candidate": "transparent (not certified safe)" },
     });
+    if let Some(frames) = v["timeline"]["frames"].as_array_mut() {
+        for f in frames {
+            f["url"] = json!(format!("/api/prediction/{id}/frame_{}.png", f["index"]));
+        }
+        v["timeline"]["bounds"] = json!(base.bbox);
+    }
     v["links"] = json!(["zones.png", "zones.geojson", "context.geojson", "v5_risk.tif", "risk_zones.tif", "stage_m.tif", "depth_proxy_m.tif", "terrain_correction_m.tif"]
         .iter()
         .map(|f| (f.to_string(), json!(format!("/api/prediction/{id}/{f}"))))
@@ -878,6 +889,12 @@ async fn prediction_file(State(app): State<Shared>, Path((id, file)): Path<(Stri
     };
     if file == "zones.png" {
         return Ok(([(header::CONTENT_TYPE, "image/png")], png.as_ref().clone()).into_response());
+    }
+    if let Some(k) = file.strip_prefix("frame_").and_then(|f| f.strip_suffix(".png")).and_then(|k| k.parse::<usize>().ok()) {
+        return match p.frames.get(k) {
+            Some(f) => Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=3600")], f.png.clone()).into_response()),
+            None => Err(ApiError(StatusCode::NOT_FOUND, json!({ "error": format!("no frame {k} ({} frames)", p.frames.len()) }))),
+        };
     }
     let f = file.clone();
     let out = tokio::task::spawn_blocking(move || -> Result<Option<(&'static str, Vec<u8>)>> {

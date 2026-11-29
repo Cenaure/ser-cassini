@@ -1,10 +1,15 @@
 //! Water level per gauge for a scenario (spec §4.1): a prescribed stage, the
-//! latest reading, a short linear trend, or an external forecast. Absolute levels
-//! are gauge zero + stage; the vertical datum is not converted.
+//! latest reading, a short linear trend, an external forecast, or the response to
+//! catchment rainfall (`runoff`, not in the spec). Absolute levels are gauge zero +
+//! stage; the vertical datum is not converted.
+//!
+//! Time-varying scenarios also give a stage series on the frame axis
+//! (now + k · step), which the animation uses; the scenario stage is its maximum.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::runoff::{self, RainParams, Rating};
 use crate::gauges::{Gauge, Reading};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -19,6 +24,9 @@ pub enum ScenarioType {
     LiveTrend,
     /// Maximum of the provider forecast (ČHMÚ H_F) and the latest reading within the horizon.
     ExternalForecast,
+    /// Latest reading + the catchment's response to rain (past `antecedent_hours`
+    /// and the forecast over the horizon): SCS-CN → Nash cascade → rating curve.
+    Rainfall,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,16 +42,88 @@ pub struct Scenario {
     pub max_age_min: f64,
     /// What-if offset added to every gauge's scenario stage, m.
     pub what_if_rise_m: f64,
+    /// Time between animation frames, min; 0 = automatic (10 min … 1 day, ≤ 24 frames).
+    pub step_min: f64,
+    /// Rainfall scenario inputs.
+    pub rainfall: RainParams,
 }
 
 impl Default for Scenario {
     fn default() -> Self {
-        Self { kind: ScenarioType::default(), horizon_min: 60.0, trend_window_min: 30.0, rising_only: true, max_age_min: 90.0, what_if_rise_m: 0.0 }
+        Self {
+            kind: ScenarioType::default(),
+            horizon_min: 60.0,
+            trend_window_min: 30.0,
+            rising_only: true,
+            max_age_min: 90.0,
+            what_if_rise_m: 0.0,
+            step_min: 0.0,
+            rainfall: RainParams::default(),
+        }
     }
 }
 
 /// The longest trend extrapolation accepted.
 pub const MAX_HORIZON_MIN: f64 = 360.0;
+/// The longest forecast / rainfall horizon (7 days).
+pub const MAX_FORECAST_HORIZON_MIN: f64 = 10_080.0;
+/// At most this many frames after the first.
+pub const MAX_FRAMES: usize = 48;
+/// Automatic frame steps, min: the first giving ≤ 24 frames.
+const NICE_STEPS_MIN: [f64; 12] = [10.0, 15.0, 20.0, 30.0, 60.0, 120.0, 180.0, 240.0, 360.0, 480.0, 720.0, 1440.0];
+
+impl Scenario {
+    pub fn max_horizon_min(&self) -> f64 {
+        match self.kind {
+            ScenarioType::LiveTrend => MAX_HORIZON_MIN,
+            _ => MAX_FORECAST_HORIZON_MIN,
+        }
+    }
+
+    /// Frame step, min, and the number of steps after "now".
+    pub fn frames(&self) -> (f64, usize) {
+        let h = self.horizon_min.clamp(0.0, self.max_horizon_min());
+        let auto = NICE_STEPS_MIN.iter().copied().find(|&st| h / st <= 24.0).unwrap_or(h / MAX_FRAMES as f64);
+        let mut step = if self.step_min > 0.0 { self.step_min } else { auto };
+        if h / step > MAX_FRAMES as f64 {
+            step = h / MAX_FRAMES as f64;
+        }
+        (step, if h > 0.0 { (h / step).ceil() as usize } else { 0 })
+    }
+}
+
+/// One point of a gauge's stage series.
+#[derive(Clone, Debug, Serialize)]
+pub struct SeriesPoint {
+    pub time: String,
+    /// Scenario stage above the gauge zero (what-if included), m.
+    pub stage_m: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discharge_m3s: Option<f64>,
+    /// Catchment rain since the previous point, mm (rainfall scenario).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rain_mm: Option<f64>,
+}
+
+/// What the rainfall scenario computed for a gauge.
+#[derive(Clone, Debug, Serialize)]
+pub struct RainSummary {
+    pub catchment_km2: f64,
+    pub catchment_center: Option<[f64; 2]>,
+    pub antecedent_mm: f64,
+    pub forecast_mm: f64,
+    pub excess_mm: f64,
+    pub snow_cm: f64,
+    pub curve_number: f64,
+    pub nash_n: i32,
+    pub nash_k_h: f64,
+    pub rating_points: usize,
+    pub discharge_now_m3s: f64,
+    pub peak_discharge_m3s: f64,
+    pub peak_at: String,
+    /// Hourly catchment rain from `antecedent_hours` before now to the horizon: [RFC 3339 hour end, mm].
+    pub hourly: Vec<(String, f64)>,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GaugeStage {
@@ -74,6 +154,104 @@ pub struct GaugeStage {
     pub snapped_river: Option<String>,
     pub snap_m: Option<f64>,
     pub flood_levels: Vec<crate::gauges::FloodLevel>,
+    /// Stage on the frame axis (time-varying scenarios); empty = constant.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<SeriesPoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rain: Option<RainSummary>,
+}
+
+impl GaugeStage {
+    /// Scenario stage at frame k (the constant stage without a series).
+    pub fn stage_at(&self, k: usize) -> Option<f64> {
+        if self.series.is_empty() {
+            self.stage_m
+        } else {
+            self.series.get(k).or(self.series.last()).map(|p| p.stage_m)
+        }
+    }
+}
+
+fn rfc(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Linear interpolation in a time-sorted series; constant beyond its ends.
+fn interp(pts: &[(DateTime<Utc>, f64)], t: DateTime<Utc>) -> Option<f64> {
+    let (first, last) = (pts.first()?, pts.last()?);
+    if t <= first.0 {
+        return Some(first.1);
+    }
+    if t >= last.0 {
+        return Some(last.1);
+    }
+    let j = pts.windows(2).position(|w| t <= w[1].0)?;
+    let ((ta, a), (tb, b)) = (pts[j], pts[j + 1]);
+    let f = (t - ta).num_seconds() as f64 / (tb - ta).num_seconds().max(1) as f64;
+    Some(a + f * (b - a))
+}
+
+/// Rainfall response series of a gauge whose latest reading is `h` (stage m).
+fn rain_series(g: &Gauge, sc: &Scenario, now: DateTime<Utc>, h: f64, flags: &mut Vec<String>) -> Option<(Vec<SeriesPoint>, RainSummary)> {
+    let rating = Rating::new(&g.rating, g.discharge_m3s.map(|q| [h, q]));
+    let Some(rating) = rating else {
+        flags.push("NO_RATING: fewer than 2 stage–discharge pairs; rainfall not counted, latest reading used".into());
+        return None;
+    };
+    let (step, k) = sc.frames();
+    let horizon_h = step * k as f64 / 60.0;
+    let hydro = match runoff::simulate(g, &sc.rainfall, now, horizon_h) {
+        Ok(x) => x,
+        Err(e) => {
+            flags.push(e);
+            return None;
+        }
+    };
+    let q_now = g.discharge_m3s.unwrap_or_else(|| rating.discharge(h));
+    let r_now = hydro.q_at(now);
+    let mut pts = Vec::with_capacity(k + 1);
+    for i in 0..=k {
+        let t = now + Duration::seconds((i as f64 * step * 60.0) as i64);
+        let mut q = q_now + hydro.q_at(t) - r_now;
+        if sc.rising_only {
+            q = q.max(q_now);
+        }
+        q = q.max(0.05 * q_now);
+        let stage = h + rating.stage(q) - rating.stage(q_now);
+        let prev = now + Duration::seconds(((i as f64 - 1.0) * step * 60.0) as i64);
+        pts.push(SeriesPoint { time: rfc(t), stage_m: stage, discharge_m3s: Some((q * 10.0).round() / 10.0), rain_mm: Some(if i == 0 { 0.0 } else { hydro.rain_between(prev, t) }) });
+    }
+    let q_peak = pts.iter().filter_map(|p| p.discharge_m3s).fold(0.0, f64::max);
+    if q_peak > 1.2 * rating.max_q() {
+        flags.push(format!(
+            "RATING_EXTRAPOLATED: peak {q_peak:.0} m³/s is beyond the highest stage–discharge pair ({:.0} m³/s); stage extrapolated (h ∝ √Q), weirs and floodplain storage not represented",
+            rating.max_q()
+        ));
+    }
+    if hydro.snow_cm >= 1.0 {
+        flags.push(format!("SNOW: {:.0} cm of snowfall in the catchment window not counted (melt not modelled)", hydro.snow_cm));
+    }
+    if hydro.hours_with_data < hydro.rain_mm.len() / 2 {
+        flags.push(format!("RAIN_DATA_PARTIAL: provider rainfall for {} of {} hours", hydro.hours_with_data, hydro.rain_mm.len()));
+    }
+    let peak = pts.iter().max_by(|a, b| a.stage_m.total_cmp(&b.stage_m)).unwrap();
+    let summary = RainSummary {
+        catchment_km2: g.catchment_km2.unwrap_or_default(),
+        catchment_center: g.catchment_center,
+        antecedent_mm: (hydro.antecedent_mm * 10.0).round() / 10.0,
+        forecast_mm: (hydro.forecast_mm * 10.0).round() / 10.0,
+        excess_mm: (hydro.excess_mm * 10.0).round() / 10.0,
+        snow_cm: (hydro.snow_cm * 10.0).round() / 10.0,
+        curve_number: sc.rainfall.curve_number,
+        nash_n: runoff::NASH_N,
+        nash_k_h: (hydro.k_h * 10.0).round() / 10.0,
+        rating_points: rating.len(),
+        discharge_now_m3s: (q_now * 10.0).round() / 10.0,
+        peak_discharge_m3s: peak.discharge_m3s.unwrap_or_default(),
+        peak_at: peak.time.clone(),
+        hourly: hydro.rain_mm.iter().enumerate().map(|(i, mm)| (rfc(hydro.t0 + Duration::hours(i as i64)), (mm * 100.0).round() / 100.0)).collect(),
+    };
+    Some((pts, summary))
 }
 
 fn t(r: &Reading) -> Option<DateTime<Utc>> {
@@ -110,11 +288,16 @@ pub fn resolve(g: &Gauge, sc: &Scenario, now: DateTime<Utc>) -> GaugeStage {
     obs.retain(|o| o.0 <= now + chrono::Duration::minutes(5));
     let latest = obs.last().copied();
     let stale = latest.is_none_or(|(ts, _)| (now - ts).num_seconds() as f64 > sc.max_age_min * 60.0);
-    let horizon_s = sc.horizon_min.clamp(0.0, MAX_HORIZON_MIN) * 60.0;
-    if sc.horizon_min > MAX_HORIZON_MIN {
-        flags.push(format!("HORIZON_CAPPED: horizon limited to {MAX_HORIZON_MIN} min"));
+    let max_h = sc.max_horizon_min();
+    let horizon_s = sc.horizon_min.clamp(0.0, max_h) * 60.0;
+    if sc.horizon_min > max_h {
+        flags.push(format!("HORIZON_CAPPED: horizon limited to {max_h} min"));
     }
+    let (step_min, n_steps) = sc.frames();
+    let axis: Vec<DateTime<Utc>> = (0..=n_steps).map(|i| now + Duration::seconds((i as f64 * step_min * 60.0) as i64)).collect();
     let (mut trend_m_per_h, mut trend_points) = (None, None);
+    let mut series: Vec<SeriesPoint> = Vec::new();
+    let mut rain = None;
     let (stage, method) = match sc.kind {
         ScenarioType::PrescribedStage => match g.stage_m {
             Some(s) => (Some(s), "prescribed stage".to_string()),
@@ -140,6 +323,7 @@ pub fn resolve(g: &Gauge, sc: &Scenario, now: DateTime<Utc>) -> GaugeStage {
                     trend_m_per_h = Some(r * 3600.0);
                     trend_points = Some(n);
                     let r = if sc.rising_only { r.max(0.0) } else { r };
+                    series = axis.iter().map(|t| SeriesPoint { time: rfc(*t), stage_m: h + r * (*t - now).num_seconds() as f64, discharge_m3s: None, rain_mm: None }).collect();
                     (Some(h + r * horizon_s), format!("latest + {}trend × {} min", if sc.rising_only { "rising-only " } else { "" }, horizon_s / 60.0))
                 }
                 None => {
@@ -151,16 +335,46 @@ pub fn resolve(g: &Gauge, sc: &Scenario, now: DateTime<Utc>) -> GaugeStage {
         ScenarioType::ExternalForecast => {
             let (ts, h) = latest.unwrap();
             let end = ts + chrono::Duration::seconds(horizon_s as i64);
-            let fmax = g.forecast.iter().filter(|r| good(r)).filter_map(|r| Some((t(r)?, r.stage_m))).filter(|(ft, _)| *ft > ts && *ft <= end).map(|f| f.1).fold(f64::NAN, f64::max);
+            let fc: Vec<(DateTime<Utc>, f64)> = g.forecast.iter().filter(|r| good(r)).filter_map(|r| Some((t(r)?, r.stage_m))).filter(|(ft, _)| *ft > ts && *ft <= end).collect();
+            let fmax = fc.iter().map(|f| f.1).fold(f64::NAN, f64::max);
             if fmax.is_finite() {
+                let mut pts = vec![(ts, h)];
+                pts.extend(fc.iter().copied());
+                let mut hi = f64::NEG_INFINITY;
+                series = axis
+                    .iter()
+                    .map(|t| {
+                        let mut v = interp(&pts, *t).unwrap_or(h);
+                        if sc.rising_only {
+                            hi = hi.max(v);
+                            v = hi;
+                        }
+                        SeriesPoint { time: rfc(*t), stage_m: v, discharge_m3s: None, rain_mm: None }
+                    })
+                    .collect();
                 (Some(h.max(fmax)), format!("max(latest, provider forecast) over {} min", horizon_s / 60.0))
             } else {
                 flags.push("NO_FORECAST: provider has no forecast in the horizon; latest reading used".into());
                 (Some(h), "latest reading (no forecast)".into())
             }
         }
+        ScenarioType::Rainfall => {
+            let (_, h) = latest.unwrap();
+            match rain_series(g, sc, now, h, &mut flags) {
+                Some((pts, summary)) => {
+                    let peak = pts.iter().map(|p| p.stage_m).fold(h, f64::max);
+                    series = pts;
+                    rain = Some(summary);
+                    (Some(peak), format!("latest + rainfall response (SCS-CN {}, Nash cascade, rating curve) over {} min", sc.rainfall.curve_number, horizon_s / 60.0))
+                }
+                None => (Some(h), "latest reading (rainfall not counted)".into()),
+            }
+        }
     };
     let stage = stage.map(|s| s + sc.what_if_rise_m);
+    for p in &mut series {
+        p.stage_m += sc.what_if_rise_m;
+    }
     if sc.what_if_rise_m != 0.0 {
         flags.push(format!("WHAT_IF: {:+} m added to the scenario stage", sc.what_if_rise_m));
     }
@@ -191,6 +405,8 @@ pub fn resolve(g: &Gauge, sc: &Scenario, now: DateTime<Utc>) -> GaugeStage {
         snapped_river: None,
         snap_m: None,
         flood_levels: g.flood_levels.clone(),
+        series,
+        rain,
     }
 }
 
@@ -217,6 +433,11 @@ mod tests {
             flood_levels: vec![],
             provider: None,
             url: None,
+            catchment_km2: None,
+            catchment_center: None,
+            rating: vec![],
+            discharge_m3s: None,
+            rainfall: vec![],
         }
     }
 

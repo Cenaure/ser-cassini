@@ -1,15 +1,45 @@
-:host { position: relative; display: block; flex: 1; min-height: 0; background: #0b0d10; }
-.map { position: absolute; inset: 0; }
-.busy {
-  position: absolute; top: 12px; left: 12px; z-index: 1000; background: var(--surface); border: 1px solid var(--hair);
-  border-radius: 4px; padding: 6px 12px; font-size: 12px; color: var(--muted);
+:host { position: fixed; inset: 0; display: block; background: var(--paper); }
+.map { position: absolute; inset: 0; transition: filter .6s ease; }
+.map.computing { filter: saturate(.45) brightness(.78); }
+
+/* ----- computing overlay ----- */
+.pulse { position: absolute; inset: 0; z-index: 900; pointer-events: none; display: grid; place-items: center; place-content: center; gap: 26px; opacity: 0; transition: opacity .6s ease; }
+.pulse.on { opacity: 1; }
+.pulse-veil {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(circle at 50% 50%, rgba(255,90,42,.08) 0, rgba(255,90,42,0) 260px),
+    radial-gradient(circle at 50% 50%, rgba(8,9,11,.55) 0, rgba(8,9,11,.4) 320px, rgba(8,9,11,.7) 100%);
+  animation: glow 4s ease-in-out infinite;
 }
-.legend { position: absolute; left: 12px; bottom: 12px; z-index: 1000; background: var(--surface); border: 1px solid var(--hair); border-radius: 4px; font-size: 12px; max-width: 260px; }
-.legend summary { cursor: pointer; padding: 6px 12px; color: var(--muted); font-size: 11px; letter-spacing: .09em; text-transform: uppercase; font-weight: 600; list-style: none; user-select: none; }
-.legend summary::-webkit-details-marker { display: none; }
-.legend summary::before { content: "▸ "; }
-.legend[open] summary::before { content: "▾ "; }
-.legend .body { padding: 0 12px 10px; display: grid; gap: 4px; }
-.legend .row { display: flex; align-items: center; gap: var(--s1); }
-.sw { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
-.sw.sq { border-radius: 2px; }
+.pulse-stage { position: relative; width: 200px; height: 200px; display: grid; place-items: center; transform: scale(.94); filter: blur(3px); transition: transform .9s var(--ease-out), filter .6s ease; }
+.pulse.on .pulse-stage { transform: none; filter: none; }
+.pulse-stage::before {
+  content: ""; position: absolute; inset: 14px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(14,15,18,.92) 0, rgba(14,15,18,.82) 70%, rgba(14,15,18,.6) 100%);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 30px 80px -20px rgba(0,0,0,.8), inset 0 1px 0 rgba(255,255,255,.05);
+}
+.pulse-ring { position: absolute; inset: 0; overflow: visible; }
+.pulse-ring circle { fill: none; }
+.track { stroke: rgba(255,255,255,.09); stroke-width: 1; }
+.track.inner { stroke: rgba(255,255,255,.05); stroke-dasharray: 1 5; }
+.spinner { transform-origin: 100px 100px; animation: rotate 2.2s linear infinite; }
+.arc { stroke: var(--accent); stroke-width: 1.6; stroke-linecap: round; stroke-dasharray: 1 490; filter: drop-shadow(0 0 6px rgba(255,90,42,.7)); animation: dash 2.2s ease-in-out infinite; }
+.ripple { stroke: var(--accent); stroke-width: 1; transform-origin: 100px 100px; animation: ripple 3.2s cubic-bezier(.2,.6,.3,1) infinite; }
+.pulse-mark { position: relative; width: 116px; margin-top: 4px; }
+.pulse-label {
+  position: relative; display: flex; align-items: center; gap: 10px; padding: 9px 18px; border-radius: 999px; overflow: hidden;
+  background: rgba(14,15,18,.86); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255,255,255,.06); box-shadow: 0 12px 30px -10px rgba(0,0,0,.7);
+  font: 600 10.5px var(--sans); letter-spacing: .22em; text-transform: uppercase; color: var(--text);
+}
+.pulse-label .sep { width: 3px; height: 3px; border-radius: 50%; background: var(--faint); }
+.pulse-label .mono { color: var(--accent); letter-spacing: .04em; font-size: 11px; }
+.pulse-line { position: absolute; left: 18px; right: 18px; bottom: 0; height: 1px; overflow: hidden; }
+.pulse-line span { position: absolute; top: 0; bottom: 0; width: 40%; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: line 1.8s ease-in-out infinite; }
+@keyframes rotate { to { transform: rotate(360deg); } }
+@keyframes dash { 0% { stroke-dasharray: 1 490; stroke-dashoffset: 0; } 50% { stroke-dasharray: 180 490; stroke-dashoffset: -40; } 100% { stroke-dasharray: 1 490; stroke-dashoffset: -490; } }
+@keyframes ripple { 0% { transform: scale(1); opacity: .45; } 100% { transform: scale(1.7); opacity: 0; } }
+@keyframes line { 0% { left: -40%; } 100% { left: 100%; } }
+@keyframes glow { 50% { opacity: .8; } }

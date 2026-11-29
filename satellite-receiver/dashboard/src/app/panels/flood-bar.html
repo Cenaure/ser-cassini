@@ -1,7 +1,70 @@
-@if (store.mode() === 'respond') {
+@if (store.mode() === 'respond' && store.floodSource() === 'prediction') {
+  <div class="btns">
+    <button class="btn play" [disabled]="!store.ready() || store.predictionState()?.state === 'loading'" (click)="store.predict()"
+            title="Run the prediction with the current scenario and what-if (a few seconds)">
+      @if (store.predictionState()?.state === 'loading') { <i class="ph ph-circle-notch spin"></i><span class="bt">Predicting</span> } @else { <i class="ph ph-cloud-lightning"></i><span class="bt">Predict</span> }
+    </button>
+  </div>
+  @if (timeline(); as t) {
+    <div class="btns">
+      <button class="btn play" [class.on]="store.framePlaying()" (click)="toggleFrames()" title="Play the flood over the horizon">
+        @if (store.framePlaying()) { <i class="ph-fill ph-pause"></i><span class="bt">Pause</span> } @else { <i class="ph-fill ph-play"></i><span class="bt">Play</span> }
+      </button>
+    </div>
+    <div class="slider-wrap timeline">
+      @if (chart(); as c) {
+        <svg class="tl-chart" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          @for (b of c.bars; track $index) {
+            <rect class="tl-rain" [attr.x]="b.x" [attr.y]="100 - b.h" [attr.width]="b.w" [attr.height]="b.h" />
+          }
+          <path class="tl-stage" [attr.d]="c.line" vector-effect="non-scaling-stroke" />
+          @if (cursor() != null) {
+            <line class="tl-cursor" [attr.x1]="cursor()" [attr.x2]="cursor()" y1="0" y2="100" vector-effect="non-scaling-stroke" />
+          }
+        </svg>
+        <div class="tl-axis">
+          <span>{{ c.stageMin | number: '1.2-2' }} → {{ c.stageMax | number: '1.2-2' }} m</span>
+          @if (c.maxRain > 0) { <span class="tl-rain-key">rain ≤ {{ c.maxRain | number: '1.0-1' }} mm/step</span> }
+        </div>
+      }
+      <input type="range" class="slider" min="0" [max]="t.frames.length - 1" step="1" [value]="store.frameIndex() ?? t.frames.length - 1"
+             aria-label="Animation frame" (input)="onFrame($any($event.target).value)">
+    </div>
+    <button class="btn chip" [class.on]="store.frameIndex() == null" (click)="store.showFrame(null)"
+            title="Show the risk zones of the whole horizon (red V4, orange HAND only, gray unknown)">Zones</button>
+    <div class="readout">
+      <div class="k">{{ t.kind === 'ramp' ? 'Rise' : 'Time' }}</div>
+      <div class="v">{{ frameTime()?.big ?? 'peak' }}</div>
+      @if (frameTime()?.small) { <div class="sub">{{ frameTime()!.small }}</div> }
+    </div>
+    <div class="readout" [title]="frameStage() ? 'Stage at ' + frameStage()!.name + ' (m above gauge zero)' : ''">
+      <div class="k">Stage</div><div class="v">{{ frameStage() ? (frameStage()!.v | number: '1.2-2') + ' m' : '—' }}</div>
+      @if (rainSoFar() != null) { <div class="sub">{{ rainSoFar()! | number: '1.0-0' }} mm rain</div> }
+    </div>
+    <div class="readout water" title="Flooded land beyond the normal river (V5 = V4 ∪ HAND), km²">
+      <div class="k">Flooded</div>
+      <div class="v">{{ frameFlooded() == null ? '—' : (frameFlooded()! | number: '1.1-1') + ' km²' }}</div>
+      @if (frame(); as f) { <div class="sub">depth ≤ {{ f.max_depth_on_land_m | number: '1.1-1' }} m</div> }
+    </div>
+  } @else {
+    <div class="slider-wrap">
+      <input type="range" class="slider" min="0" [max]="whatIfMax" step="0.5" [value]="store.whatIfM()"
+             aria-label="What-if offset in metres added to every gauge" (input)="onWhatIf($any($event.target).value)">
+    </div>
+    <div class="readout"><div class="k">What-if</div><div class="v">+{{ store.whatIfM() | number: '1.1-1' }} m</div></div>
+    <div class="readout water" title="V5 risk envelope (V4 ∪ HAND) in the city, km²">
+      <div class="k">V5 envelope</div><div class="v">{{ areas() ? (areas()!.v5_union | number: '1.1-1') + ' km²' : '—' }}</div>
+    </div>
+    <div class="readout" title="V4: connected inundation (high-risk zone), km²">
+      <div class="k">V4 flood</div><div class="v">{{ areas() ? (areas()!.v4_peak | number: '1.1-1') + ' km²' : '—' }}</div>
+    </div>
+  }
+} @else if (store.mode() === 'respond') {
   <div class="btns">
     <button class="btn play" [class.on]="store.playing()" [disabled]="!playable()" (click)="toggle()"
-            title="Replay the rises computed so far (no new runs)">{{ store.playing() ? '❚❚ Pause' : '▶ Play' }}</button>
+            title="Replay the rises computed so far (no new runs)">
+      @if (store.playing()) { <i class="ph-fill ph-pause"></i>Pause } @else { <i class="ph-fill ph-play"></i>Play }
+    </button>
   </div>
   <div class="slider-wrap">
     <div class="ticks">

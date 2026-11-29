@@ -27,6 +27,21 @@ pub struct Reading {
     pub quality: Option<String>,
 }
 
+/// Catchment-mean liquid precipitation of one hour, mm (the hour ending at `timestamp`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RainHour {
+    /// RFC 3339, end of the hour.
+    pub timestamp: String,
+    pub mm: f64,
+    /// Snowfall in the hour, cm (not counted as runoff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snow_cm: Option<f64>,
+    /// Forecast (after the provider's current hour) rather than analysed past.
+    #[serde(default)]
+    pub forecast: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FloodLevel {
@@ -66,6 +81,21 @@ pub struct Gauge {
     pub provider: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Catchment area upstream of the gauge, km² (rainfall scenario).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchment_km2: Option<f64>,
+    /// Approximate catchment centre [lon, lat], where the rainfall is sampled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchment_center: Option<[f64; 2]>,
+    /// Stage–discharge pairs [stage m above gauge zero, discharge m³/s] (rating curve).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rating: Vec<[f64; 2]>,
+    /// Latest discharge reading, m³/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discharge_m3s: Option<f64>,
+    /// Hourly catchment rainfall (past and forecast), filled for the rainfall scenario.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rainfall: Vec<RainHour>,
 }
 
 fn http() -> Result<Client> {
@@ -91,7 +121,7 @@ pub fn for_bbox(bbox: [f64; 4]) -> (Vec<Gauge>, Vec<String>) {
 }
 
 /// Cached provider responses: metadata for a day, live data for 5 minutes.
-fn cached(key: &str, ttl: Duration, fetch: impl FnOnce() -> Result<Value>) -> Result<Value> {
+pub(crate) fn cached(key: &str, ttl: Duration, fetch: impl FnOnce() -> Result<Value>) -> Result<Value> {
     static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (Instant, Value)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some((t, v)) = cache.lock().unwrap().get(key) {
@@ -104,7 +134,7 @@ fn cached(key: &str, ttl: Duration, fetch: impl FnOnce() -> Result<Value>) -> Re
     Ok(v)
 }
 
-fn get_json(url: &str) -> Result<Value> {
+pub(crate) fn get_json(url: &str) -> Result<Value> {
     let r = http()?.get(url).send()?.error_for_status()?;
     Ok(r.json()?)
 }
@@ -123,8 +153,9 @@ fn chmi(bbox: [f64; 4]) -> Result<Vec<Gauge>> {
     let (Some(id), Some(lat), Some(lon), Some(zero)) = (id, lat, lon, zero) else {
         anyhow::bail!("meta3.json: unexpected columns {header:?}");
     };
+    let rows = table["values"].as_array().context("meta3 values")?;
     let mut out = Vec::new();
-    for row in table["values"].as_array().context("meta3 values")? {
+    for row in rows {
         let f = |c: Option<usize>| c.and_then(|c| row.get(c)).and_then(Value::as_f64);
         let s = |c: Option<usize>| c.and_then(|c| row.get(c)).and_then(Value::as_str).map(String::from);
         let (Some(la), Some(lo), Some(z)) = (f(Some(lat)), f(Some(lon)), f(Some(zero))) else { continue };
@@ -152,6 +183,15 @@ fn chmi(bbox: [f64; 4]) -> Result<Vec<Gauge>> {
             flood_levels: levels,
             provider: Some("ČHMÚ open data (opendata.chmi.cz)".into()),
             url: s(col("WWW_CHMI")),
+            catchment_km2: f(col("PLO_STA")),
+            catchment_center: f(col("PLO_STA")).and_then(|a| chmi_catchment_center(rows, &col, row, a)),
+            // Published stage/discharge pairs: dry-weather, mean, flood degrees 1–4 (cm, m³/s).
+            rating: [("DRYH", "DRYQ"), ("HA", "QA"), ("SPA1H", "SPA1Q"), ("SPA2H", "SPA2Q"), ("SPA3H", "SPA3Q"), ("SPA4H", "SPA4Q")]
+                .iter()
+                .filter_map(|(h, q)| Some([f(col(h))? / 100.0, f(col(q))?]))
+                .collect(),
+            discharge_m3s: None,
+            rainfall: Vec::new(),
         });
     }
     std::thread::scope(|sc| {
@@ -171,6 +211,8 @@ fn chmi(bbox: [f64; 4]) -> Result<Vec<Gauge>> {
                     match ts["tsConID"].as_str() {
                         Some("H") => g.measurements = readings,
                         Some("H_F") => g.forecast = readings,
+                        // Discharge is in m³/s (the reading's stage field holds value / 100).
+                        Some("Q") => g.discharge_m3s = readings.last().map(|r| r.stage_m * 100.0),
                         _ => {}
                     }
                 }
@@ -178,6 +220,32 @@ fn chmi(bbox: [f64; 4]) -> Result<Vec<Gauge>> {
         }
     });
     Ok(out)
+}
+
+/// Approximate catchment centre of a ČHMÚ gauge: a disk of the catchment's area,
+/// centred one radius upstream. "Upstream" points to the station on the same stream
+/// whose river kilometre (RICKM, from the mouth) is nearest to own + 1.3 radii
+/// (rivers meander); without one the disk is centred on the gauge.
+fn chmi_catchment_center(rows: &[Value], col: &dyn Fn(&str) -> Option<usize>, row: &Value, area_km2: f64) -> Option<[f64; 2]> {
+    let get = |r: &Value, c: &str| col(c).and_then(|c| r.get(c)).cloned().unwrap_or(Value::Null);
+    let (lat, lon) = (get(row, "GEOGR1").as_f64()?, get(row, "GEOGR2").as_f64()?);
+    let radius_km = (area_km2 / std::f64::consts::PI).sqrt();
+    let (stream, km) = (get(row, "STREAM_NAME"), get(row, "RICKM").as_f64());
+    let target = km.map(|k| k + 1.3 * radius_km);
+    let up = rows
+        .iter()
+        .filter(|r| stream.is_string() && get(r, "STREAM_NAME") == stream)
+        .filter_map(|r| Some((get(r, "RICKM").as_f64()?, get(r, "GEOGR1").as_f64()?, get(r, "GEOGR2").as_f64()?)))
+        .filter(|&(k, la, lo)| km.is_some_and(|own| k > own + 1.0) && (la, lo) != (lat, lon))
+        .min_by(|a, b| (a.0 - target.unwrap()).abs().total_cmp(&(b.0 - target.unwrap()).abs()));
+    let Some((_, la, lo)) = up else { return Some([lon, lat]) };
+    let kx = 111.32 * lat.to_radians().cos();
+    let (dx, dy) = ((lo - lon) * kx, (la - lat) * 110.57);
+    let d = (dx * dx + dy * dy).sqrt();
+    if d < 0.5 {
+        return Some([lon, lat]);
+    }
+    Some([lon + dx / d * radius_km / kx, lat + dy / d * radius_km / 110.57])
 }
 
 const PEGEL: &str = "https://www.pegelonline.wsv.de/webservices/rest-api/v2";
@@ -228,6 +296,11 @@ fn pegelonline(bbox: [f64; 4]) -> Result<Vec<Gauge>> {
             flood_levels: levels,
             provider: Some("PEGELONLINE (WSV)".into()),
             url: Some(format!("https://www.pegelonline.wsv.de/gast/stammdaten?pegelnr={}", st["number"].as_str().unwrap_or(""))),
+            catchment_km2: None,
+            catchment_center: None,
+            rating: Vec::new(),
+            discharge_m3s: None,
+            rainfall: Vec::new(),
         });
         let m_url = format!("{PEGEL}/stations/{uuid}/W/measurements.json?start=PT3H");
         if let Ok(v) = cached(&m_url, Duration::from_secs(300), || get_json(&m_url)) {

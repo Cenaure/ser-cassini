@@ -1,84 +1,236 @@
-@if (store.result(); as r) {
-  <div class="sec-title">
-    <h2>Evacuation points</h2>
-    <span class="pill" [class.ok]="r.status === 'OPTIMAL'" [class.busy]="r.status === 'FEASIBLE'"
-          [class.bad]="r.status === 'INFEASIBLE' || r.status === 'PARTIAL'"
-          [title]="r.status === 'FEASIBLE' ? 'Time limit reached: best plan found, not proven optimal' : ''">{{ r.status }}</span>
-  </div>
-  <div class="sub">
-    {{ r.city.name }} · {{ r.mode }}{{ r.mode === 'respond' && store.activeRun()?.params?.riseM != null ? ' · river +' + store.activeRun()!.params.riseM!.toFixed(1) + ' m' : '' }}
-    · solved in <span class="mono">{{ r.seconds }} s</span>
-  </div>
+@if (store.mode() === 'sites') {
+  @if (store.catalogue(); as c) {
+    <div class="sec-title"><h2>Evacuation sites</h2></div>
+    <div class="sub">{{ c.city.name }} · high ground, large enough, near a street</div>
 
-  <section class="figures">
-    <div><div class="lbl">To move</div><div class="v">{{ fmtInt(r.summary.walking_demand) }}</div><div class="k">people</div></div>
-    <div><div class="lbl">Served</div><div class="v">{{ fmtPct(r.summary.coverage) }}</div><div class="k">{{ fmtInt(r.summary.served) }}</div></div>
-    <div><div class="lbl">Unserved</div><div class="v" [class.alert]="r.summary.unserved > 0.5">{{ fmtInt(r.summary.unserved) }}</div><div class="k">people</div></div>
-    <div><div class="lbl">In time</div><div class="v">{{ fmtPct(r.summary.timely_coverage) }}</div><div class="k">≤ t₀ walk</div></div>
-    <div><div class="lbl">Mean walk</div><div class="v">{{ fmtMin(r.summary.mean_walk_s) }}</div><div class="k">per person</div></div>
-    <div><div class="lbl">Stations</div><div class="v">{{ r.summary.stations_open }}</div><div class="k">{{ r.summary.stations_new }} new</div></div>
-    <div><div class="lbl">Modules</div><div class="v">{{ r.summary.modules_new }}</div><div class="k">{{ r.summary.modules_left ?? '—' }} left</div></div>
-    <div><div class="lbl">Flooded</div><div class="v">{{ r.flood.area_km2.flooded + r.flood.area_km2.flooded_inferred | number: '1.0-2' }}</div><div class="k">km²</div></div>
-    <div><div class="lbl">At risk</div><div class="v">{{ r.flood.area_km2.at_risk | number: '1.0-2' }}</div><div class="k">km²</div></div>
-  </section>
+    <section class="figures">
+      <div><div class="lbl">Sites</div><div class="v">{{ fmtInt(c.summary.sites) }}</div><div class="k">of {{ fmtInt(c.summary.candidates) }} candidates</div></div>
+      <div><div class="lbl">Capacity</div><div class="v">{{ fmtInt(c.summary.capacity) }}</div><div class="k">people, with modules</div></div>
+      <div><div class="lbl">Buildings</div><div class="v">{{ fmtInt(c.summary.capacity_without_modules) }}</div><div class="k">people, no modules</div></div>
+      <div><div class="lbl">Too low</div><div class="v">{{ fmtInt(c.summary.excluded.low) }}</div><div class="k">&lt; {{ c.rules.plan_min_hand_m }} m above river</div></div>
+      <div><div class="lbl">Too small</div><div class="v">{{ fmtInt(c.summary.excluded.small) }}</div><div class="k">&lt; {{ fmtInt(c.rules.min_station_capacity) }} people</div></div>
+      <div><div class="lbl">No street</div><div class="v">{{ fmtInt(c.summary.excluded.off_network) }}</div><div class="k">within {{ c.rules.snap_m }} m</div></div>
+    </section>
 
-  <hr class="rule">
-
-  <div class="sec-title"><h2>Stations</h2><small>by people assigned</small></div>
-  <div class="dlist">
-    @for (s of shown(); track s.id; let i = $index) {
-      <div class="dcard" [class.sel]="store.selectedStation() === s.id" [style.--edge]="utilColor(s.utilisation)" (click)="select(s)">
-        <div class="dc-head">
-          <span class="dc-rank">{{ i + 1 }}</span>
-          <div class="min0">
-            <div class="dc-name" [title]="s.name ?? s.kind">{{ s.name ?? s.kind }}</div>
-            <div class="dc-meta">{{ s.kind }}{{ s.new ? ' · new' : '' }}{{ s.risk_group ? ' · ' + s.risk_group : '' }}</div>
-          </div>
-          <div class="dc-cd">
-            <div class="v">{{ fmtInt(s.assigned) }}</div>
-            <div class="lbl">of {{ fmtInt(s.capacity) }}</div>
-          </div>
-        </div>
-        <div class="bar"><span [style.width.%]="(s.utilisation ?? 0) * 100" [style.background]="utilColor(s.utilisation)"></span></div>
-        @if (s.modules_total || s.flags.length) {
-          <div class="chips">
-            @if (s.modules_total) {
-              <span class="chip">{{ s.modules_total }} modules{{ s.modules_new ? ' (' + s.modules_new + ' new)' : '' }}</span>
-            }
-            @for (f of s.flags; track f) {
-              <span class="chip">{{ f }}</span>
-            }
-          </div>
-        }
-      </div>
-    } @empty {
-      <p class="note">No station opened.</p>
-    }
-  </div>
-  @if (stations().length > shown().length) {
-    <button class="btn wide" (click)="more()">Show more ({{ stations().length - shown().length }} left)</button>
-  }
-
-  @if (r.warnings.length || r.data_gaps.length) {
     <hr class="rule">
-    <details class="gaps">
-      <summary class="lbl">Warnings and data gaps ({{ r.warnings.length + r.data_gaps.length }})</summary>
-      <ul>
-        @for (w of r.warnings; track $index) { <li class="warn">{{ text(w) }}</li> }
-        @for (g of r.data_gaps; track $index) { <li>{{ text(g) }}</li> }
-      </ul>
-    </details>
+
+    <div class="sec-title"><h2>Sites</h2><small>by capacity</small></div>
+    <div class="dlist">
+      @for (s of shownSites(); track s.id; let i = $index) {
+        <div class="dcard" [class.sel]="store.selectedStation() === s.id" [style.--edge]="heightColor(s.hand_m)" (click)="selectSite(s.id)">
+          <div class="dc-head">
+            <span class="dc-rank">{{ i + 1 }}</span>
+            <div class="min0">
+              <div class="dc-name" [title]="s.name ?? s.kind">{{ s.name ?? s.kind }}</div>
+              <div class="dc-meta">{{ s.kind }}{{ s.hand_m != null ? ' · ' + (s.hand_m | number: '1.0-0') + ' m above river' : '' }}</div>
+            </div>
+            <div class="dc-cd">
+              <div class="v">{{ fmtInt(s.capacity) }}</div>
+              <div class="lbl">people</div>
+            </div>
+          </div>
+          @if (s.max_modules) {
+            <div class="chips"><span class="chip">building {{ fmtInt(s.base_capacity) }} + up to {{ s.max_modules }} modules</span></div>
+          }
+        </div>
+      } @empty {
+        <p class="note">No site meets the rules.</p>
+      }
+    </div>
+    @if (sites().length > shownSites().length) {
+      <button class="btn wide" (click)="more()"><i class="ph ph-caret-down"></i>Show more ({{ sites().length - shownSites().length }} left)</button>
+    }
+  } @else {
+    <p class="placeholder">
+      <i class="ph ph-buildings"></i>
+      The <b>Sites</b> view lists every place in the city that can take people in a flood.<br>
+      Switch to <b>Flood projection</b> to raise the river and see who goes where.
+    </p>
   }
 } @else {
-  @switch (store.activeRun()?.state) {
-    @case ('running') { <p class="placeholder">Computing… the solver usually takes 10 s to 2 min.</p> }
-    @case ('submitting') { <p class="placeholder">Submitting…</p> }
-    @case ('failed') { <p class="placeholder err">{{ store.activeRun()!.error }}</p> }
-    @default {
-      <p class="placeholder">
-        Pick a city and press <b>Compute evacuation points</b>.<br>
-        In <b>Respond</b> mode the river is raised by the selected height and the detector opens sites on dry, high ground.
-      </p>
+  @if (store.floodSource() === 'prediction') {
+    @if (store.prediction(); as p) {
+      <div class="sec-title">
+        <h2>Predicted flood</h2>
+        <span class="pill tag" title="Static screening from gauge stages; not validated, not a certified safety assessment">Experimental · V5</span>
+      </div>
+      <div class="sub">{{ scenarioName(p.scenario_type) }} · {{ p.reference_time | date: 'd MMM HH:mm' }} · {{ p.gauges_used }} gauges ·
+        <span class="mono">{{ p.seconds }} s</span></div>
+      <section class="figures">
+        <div title="V5 = V4 ∪ HAND: the exclusion envelope"><div class="lbl">V5 envelope</div><div class="v">{{ p.areas_km2.v5_union | number: '1.0-2' }}</div><div class="k">km²</div></div>
+        <div title="V4: connected inundation on corrected terrain (red)"><div class="lbl">High risk</div><div class="v">{{ p.areas_km2.zones.high_risk | number: '1.0-2' }}</div><div class="k">km² (V4)</div></div>
+        <div title="HAND only, no open path at this level (orange)"><div class="lbl">Potential</div><div class="v">{{ p.areas_km2.zones.potential_flood | number: '1.0-2' }}</div><div class="k">km² (HAND)</div></div>
+        <div title="Not reliably modelled: ungauged river or no terrain (gray)"><div class="lbl">Unknown</div><div class="v">{{ p.areas_km2.zones.unknown | number: '1.0-2' }}</div><div class="k">km²</div></div>
+        <div><div class="lbl">On land</div><div class="v">{{ p.areas_km2.v5_additional | number: '1.0-2' }}</div><div class="k">km² beyond river</div></div>
+        <div title="Static scenario proxy inside V4, not a measured depth"><div class="lbl">Depth proxy</div><div class="v">{{ p.max_depth_proxy_m | number: '1.0-1' }}</div><div class="k">m max</div></div>
+      </section>
+      @if (store.result()?.prediction; as rp) {
+        <div class="sec-title"><h2>Sites excluded</h2><small>of {{ fmtInt(rp.excluded_candidates.candidates) }} candidates</small></div>
+        <section class="figures">
+          <div><div class="lbl">V4 (red)</div><div class="v">{{ fmtInt(rp.excluded_candidates.v4) }}</div></div>
+          <div><div class="lbl">HAND only</div><div class="v">{{ fmtInt(rp.excluded_candidates.hand_only) }}</div></div>
+          <div><div class="lbl">Unknown</div><div class="v">{{ fmtInt(rp.excluded_candidates.unknown) }}</div></div>
+          <div><div class="lbl">Water</div><div class="v">{{ fmtInt(rp.excluded_candidates.permanent_water) }}</div></div>
+          <div title="No street route to the edge of the area avoiding every hazard zone"><div class="lbl">No access</div><div class="v">{{ fmtInt(rp.excluded_candidates.access) }}</div></div>
+          <div><div class="lbl">Total</div><div class="v">{{ fmtInt(rp.excluded_candidates.any) }}</div></div>
+        </section>
+      }
+    } @else if (store.predictionState()?.state === 'loading') {
+      <p class="note"><i class="ph ph-circle-notch spin"></i> Predicting…</p>
+    }
+
+    <div class="sec-title"><h2>River gauges</h2>
+      <button class="btn icon" title="Reload gauge readings" (click)="store.loadGauges(true)"><i class="ph ph-arrow-clockwise"></i></button>
+    </div>
+    @switch (gaugeStatus()) {
+      @case ('loading') { <p class="note">Loading gauges…</p> }
+      @case ('error') { <p class="err">{{ gaugeError() }}</p> }
+      @default {
+        <div class="dlist">
+          @for (g of gaugeRows(); track g.id) {
+            <div class="dcard" [class.dim]="g.used === false" [style.--edge]="g.color">
+              <div class="dc-head">
+                <div class="min0">
+                  <div class="dc-name" [title]="g.name">{{ g.name }}</div>
+                  <div class="dc-meta">{{ g.river ?? '—' }} · now {{ g.latest == null ? '—' : (g.latest | number: '1.2-2') + ' m' }}{{ g.trend == null ? '' : ' · ' + (g.trend >= 0 ? '+' : '') + (g.trend * 100 | number: '1.0-0') + ' cm/h' }}</div>
+                </div>
+                <div class="dc-cd">
+                  @if (store.scenario() === 'custom') {
+                    <input class="input num stage" type="number" step="0.1" min="-5" max="30" [value]="g.custom ?? ''"
+                           [attr.aria-label]="'Stage at ' + g.name" (change)="setStage(g.id, $any($event.target).value)">
+                  } @else {
+                    <div class="v">{{ g.stage == null ? '—' : (g.stage | number: '1.2-2') }}</div>
+                  }
+                  <div class="lbl">m stage</div>
+                </div>
+              </div>
+              @if (g.level || g.flags.length || g.used === false) {
+                <div class="chips">
+                  @if (g.level) { <span class="chip" [style.color]="g.color">{{ g.level }}</span> }
+                  @if (g.used === false) { <span class="chip">not used</span> }
+                  @for (f of g.flags; track f) { <span class="chip" [title]="f">{{ f.split(':')[0] }}</span> }
+                </div>
+              }
+            </div>
+          } @empty {
+            <p class="note">No gauges with live data in this city.</p>
+          }
+        </div>
+      }
+    }
+    @if (store.prediction(); as p) {
+      @if (p.warnings.length) {
+        <details class="gaps">
+          <summary class="lbl"><i class="ph ph-warning"></i>Prediction warnings ({{ p.warnings.length }})</summary>
+          <ul>@for (w of p.warnings; track $index) { <li class="warn">{{ w.code }}: {{ w.message }}</li> }</ul>
+        </details>
+      }
+    }
+    <hr class="rule">
+  }
+  @if (store.result(); as r) {
+    <div class="sec-title">
+      <h2>Evacuation points</h2>
+      <span class="pill" [class.ok]="r.status === 'OPTIMAL'" [class.busy]="r.status === 'FEASIBLE'"
+            [class.bad]="r.status === 'INFEASIBLE' || r.status === 'PARTIAL'"
+            [title]="r.status === 'FEASIBLE' ? 'Time limit reached: best plan found, not proven optimal' : ''">{{ r.status | titlecase }}</span>
+    </div>
+    <div class="sub">
+      {{ r.city.name }} · {{ r.mode }}{{ r.mode === 'respond' && store.activeRun()?.params?.riseM != null ? ' · river +' + store.activeRun()!.params.riseM!.toFixed(1) + ' m' : '' }}{{ r.prediction ? ' · predicted flood' : '' }}
+      · solved in <span class="mono">{{ r.seconds }} s</span>
+    </div>
+
+    <section class="figures">
+      <div><div class="lbl">To move</div><div class="v">{{ fmtInt(r.summary.walking_demand) }}</div><div class="k">people</div></div>
+      <div><div class="lbl">Served</div><div class="v">{{ fmtPct(r.summary.coverage) }}</div><div class="k">{{ fmtInt(r.summary.served) }}</div></div>
+      <div><div class="lbl">Unserved</div><div class="v" [class.alert]="r.summary.unserved > 0.5">{{ fmtInt(r.summary.unserved) }}</div><div class="k">people</div></div>
+      <div><div class="lbl">In time</div><div class="v">{{ fmtPct(r.summary.timely_coverage) }}</div><div class="k">≤ t₀ walk</div></div>
+      <div><div class="lbl">Mean walk</div><div class="v">{{ fmtMin(r.summary.mean_walk_s) }}</div><div class="k">per person</div></div>
+      <div><div class="lbl">Stations</div><div class="v">{{ r.summary.stations_open }}</div><div class="k">{{ r.summary.stations_new }} new</div></div>
+      <div><div class="lbl">Modules</div><div class="v">{{ r.summary.modules_new }}</div><div class="k">{{ r.summary.modules_left ?? '—' }} left</div></div>
+      <div><div class="lbl">Flooded</div><div class="v">{{ r.flood.area_km2.flooded + r.flood.area_km2.flooded_inferred | number: '1.0-2' }}</div><div class="k">km²</div></div>
+      <div><div class="lbl">At risk</div><div class="v">{{ r.flood.area_km2.at_risk | number: '1.0-2' }}</div><div class="k">km²</div></div>
+    </section>
+    @if (r.summary.unserved > 0.5 || r.summary.served_by_fallback > 0.5) {
+      <ul class="why">
+        @if (r.summary.unserved_by_reason.capacity > 0.5) {
+          <li class="warn">{{ fmtInt(r.summary.unserved_by_reason.capacity) }} can reach a safe site but find no room: add modules</li>
+        }
+        @if (r.summary.unserved_by_reason.no_site_in_reach > 0.5) {
+          <li class="warn">{{ fmtInt(r.summary.unserved_by_reason.no_site_in_reach) }} have no safe site within walking reach: need transport</li>
+        }
+        @if (r.summary.unserved_by_reason.no_network > 0.5) {
+          <li class="warn">{{ fmtInt(r.summary.unserved_by_reason.no_network) }} have no walkable street nearby</li>
+        }
+        @if (r.summary.served_by_fallback > 0.5) {
+          <li>{{ fmtInt(r.summary.served_by_fallback) }} placed by fallback (longer walk or a smaller site)</li>
+        }
+      </ul>
+    }
+
+    <hr class="rule">
+
+    <div class="sec-title"><h2>Stations</h2><small>by people assigned</small></div>
+    <div class="dlist">
+      @for (s of shown(); track s.id; let i = $index) {
+        <div class="dcard" [class.sel]="store.selectedStation() === s.id" [style.--edge]="utilColor(s.utilisation)" (click)="select(s)">
+          <div class="dc-head">
+            <span class="dc-rank">{{ i + 1 }}</span>
+            <div class="min0">
+              <div class="dc-name" [title]="s.name ?? s.kind">{{ s.name ?? s.kind }}</div>
+              <div class="dc-meta">{{ s.kind }}{{ s.new ? ' · new' : '' }}{{ s.risk_group ? ' · ' + s.risk_group : '' }}</div>
+            </div>
+            <div class="dc-cd">
+              <div class="v">{{ fmtInt(s.assigned) }}</div>
+              <div class="lbl">of {{ fmtInt(s.capacity) }}</div>
+            </div>
+          </div>
+          <div class="bar"><span [style.width.%]="(s.utilisation ?? 0) * 100" [style.background]="utilColor(s.utilisation)"></span></div>
+          @if (s.modules_total || s.flags.length) {
+            <div class="chips">
+              @if (s.modules_total) {
+                <span class="chip">{{ s.modules_total }} modules{{ s.modules_new ? ' (' + s.modules_new + ' new)' : '' }}</span>
+              }
+              @for (f of s.flags; track f) {
+                <span class="chip">{{ f }}</span>
+              }
+            </div>
+          }
+        </div>
+      } @empty {
+        <p class="note">No station opened.</p>
+      }
+    </div>
+    @if (stations().length > shown().length) {
+      <button class="btn wide" (click)="more()"><i class="ph ph-caret-down"></i>Show more ({{ stations().length - shown().length }} left)</button>
+    }
+
+    @if (r.warnings.length || r.data_gaps.length) {
+      <hr class="rule">
+      <details class="gaps">
+        <summary class="lbl"><i class="ph ph-warning"></i>Warnings and data gaps ({{ r.warnings.length + r.data_gaps.length }})</summary>
+        <ul>
+          @for (w of r.warnings; track $index) { <li class="warn">{{ text(w) }}</li> }
+          @for (g of r.data_gaps; track $index) { <li>{{ text(g) }}</li> }
+        </ul>
+      </details>
+    }
+  } @else {
+    @switch (store.activeRun()?.state) {
+      @case ('running') { <p class="placeholder"><i class="ph ph-circle-notch spin"></i>Computing… the solver usually takes 10 s to 2 min.</p> }
+      @case ('submitting') { <p class="placeholder">Submitting…</p> }
+      @case ('failed') { <p class="placeholder err">{{ store.activeRun()!.error }}</p> }
+      @default {
+        @if (store.floodSource() === 'prediction') {
+          <p class="note">{{ store.prediction() ? 'Press Compute evacuation points to place stations outside the predicted zones.' : 'Press Predict flood: the gauges above set the river level.' }}</p>
+        } @else {
+        <p class="placeholder">
+          <i class="ph ph-path"></i>
+          Pick a city, set the flood rise and press <b>Compute evacuation points</b>.<br>
+          The river is raised by the selected height; the detector opens sites on dry, high ground and routes people to them.
+        </p>
+        }
+      }
     }
   }
 }

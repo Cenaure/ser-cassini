@@ -127,12 +127,48 @@ pub fn water_polygons(aoi: &Aoi, mask: &Grid, min_px: f64) -> Result<Value> {
             let p = p.simplify(SIMPLIFY_PX).map_coords(&geo);
             json!({
                 "type": "Feature",
-                "properties": { "area_m2": area_m2 },
+                "properties": { "source": "sentinel-1", "area_m2": area_m2 },
                 "geometry": { "type": "Polygon", "coordinates": polygon_coords(&p) }
             })
         })
         .collect();
     Ok(collection(features))
+}
+
+/// Clear the mask's water (1 → 0) inside the polygons ([lon, lat], outer ring + holes)
+/// and up to `grow` pixels around them.
+pub fn mask_out(aoi: &Aoi, mask: &mut Grid, polygons: &[&Vec<Vec<[f64; 2]>>], grow: usize) {
+    let [x0, y0, x1, y1] = aoi.bbox;
+    let (w, h) = (mask.width, mask.height);
+    let (dx, dy) = ((x1 - x0) / w as f64, (y1 - y0) / h as f64);
+    let mut inside = vec![false; w * h];
+    for poly in polygons {
+        let Some(outer) = poly.first() else { continue };
+        let (lo, hi) = crate::evac::grid::ring_bbox(outer);
+        let col = |x: f64| ((x - x0) / dx).floor().clamp(0.0, w as f64 - 1.0) as usize;
+        let row = |y: f64| ((y1 - y) / dy).floor().clamp(0.0, h as f64 - 1.0) as usize;
+        for r in row(hi[1])..=row(lo[1]) {
+            for c in col(lo[0])..=col(hi[0]) {
+                let p = [x0 + (c as f64 + 0.5) * dx, y1 - (r as f64 + 0.5) * dy];
+                let pip = crate::evac::grid::point_in_ring;
+                if pip(p, outer) && !poly[1..].iter().any(|hole| pip(p, hole)) {
+                    inside[r * w + c] = true;
+                }
+            }
+        }
+    }
+    let g = grow as isize;
+    for i in (0..w * h).filter(|&i| inside[i]) {
+        let (r, c) = ((i / w) as isize, (i % w) as isize);
+        for rr in (r - g).max(0)..=(r + g).min(h as isize - 1) {
+            for cc in (c - g).max(0)..=(c + g).min(w as isize - 1) {
+                let k = rr as usize * w + cc as usize;
+                if mask.values[k] == 1.0 {
+                    mask.values[k] = 0.0;
+                }
+            }
+        }
+    }
 }
 
 /// Ground area of one pixel in m² (at the AOI's mid latitude).

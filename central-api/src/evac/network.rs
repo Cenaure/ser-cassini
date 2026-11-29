@@ -4,6 +4,7 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use super::{
@@ -270,7 +271,8 @@ pub struct Access {
 
 /// Dijkstra from every site with cutoff T_max; T_ij = a_i + d + a_j (rounded up).
 /// The graph is walked from the site outwards, so an edge u → v costs the time to
-/// walk v → u (people walk towards the site).
+/// walk v → u (people walk towards the site). Sites run in parallel; the result is
+/// in site order as if run one after another.
 pub fn accessibility(
     net: &WalkNet,
     edges: &[EdgeState],
@@ -279,62 +281,82 @@ pub fn accessibility(
     t_max: u32,
 ) -> Vec<Access> {
     let n = net.xy.len();
-    let mut at_node: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut at_node: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, s) in districts.iter().enumerate() {
         if let Some(s) = s {
-            at_node.entry(s.node).or_default().push(i);
+            at_node[s.node as usize].push(i);
         }
     }
-    let mut dist = vec![u32::MAX; n];
-    let mut flags = vec![0u8; n];
-    let mut touched = Vec::new();
-    let mut out = Vec::new();
-    for (j, s) in sites.iter().enumerate() {
-        let Some(s) = s else { continue };
-        let a_j = s.access_s;
-        let cutoff = (t_max as f64 - a_j).max(0.0) as u32;
-        for &k in &touched {
-            dist[k] = u32::MAX;
-            flags[k] = 0;
-        }
-        touched.clear();
-        let mut heap = BinaryHeap::new();
-        dist[s.node as usize] = 0;
-        touched.push(s.node as usize);
-        heap.push(Reverse((0u32, s.node)));
-        while let Some(Reverse((d, u))) = heap.pop() {
-            if d > dist[u as usize] {
-                continue;
-            }
-            if let Some(ds) = at_node.get(&u) {
-                for &i in ds {
-                    let a_i = districts[i].unwrap().access_s;
-                    let t = (a_i + d as f64 + a_j).ceil();
-                    if t <= t_max as f64 {
-                        out.push(Access { i, j, t: t as u32, flags: flags[u as usize] });
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(sites.len().max(1));
+    let mut per_site: Vec<Vec<Access>> = vec![Vec::new(); sites.len()];
+    let parts: Vec<Vec<(usize, Vec<Access>)>> = std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut dist = vec![u32::MAX; n];
+                    let mut flags = vec![0u8; n];
+                    let mut touched = Vec::new();
+                    let mut heap = BinaryHeap::new();
+                    let mut done = Vec::new();
+                    loop {
+                        let j = next.fetch_add(1, Ordering::Relaxed);
+                        if j >= sites.len() {
+                            break done;
+                        }
+                        let Some(s) = sites[j] else { continue };
+                        for &k in &touched {
+                            dist[k] = u32::MAX;
+                            flags[k] = 0;
+                        }
+                        touched.clear();
+                        let mut out = Vec::new();
+                        let a_j = s.access_s;
+                        let cutoff = (t_max as f64 - a_j).max(0.0) as u32;
+                        heap.clear();
+                        dist[s.node as usize] = 0;
+                        touched.push(s.node as usize);
+                        heap.push(Reverse((0u32, s.node)));
+                        while let Some(Reverse((d, u))) = heap.pop() {
+                            if d > dist[u as usize] {
+                                continue;
+                            }
+                            for &i in &at_node[u as usize] {
+                                let a_i = districts[i].unwrap().access_s;
+                                let t = (a_i + d as f64 + a_j).ceil();
+                                if t <= t_max as f64 {
+                                    out.push(Access { i, j, t: t as u32, flags: flags[u as usize] });
+                                }
+                            }
+                            for &k in &net.adj[u as usize] {
+                                let (e, st) = (&net.edges[k as usize], edges[k as usize]);
+                                if !st.open {
+                                    continue;
+                                }
+                                // Walking v → u: if u is e.a, people walk b → a.
+                                let (v, w) = if e.a == u { (e.b, st.w_ba) } else { (e.a, st.w_ab) };
+                                let nd = d.saturating_add(w);
+                                if nd <= cutoff && nd < dist[v as usize] {
+                                    if dist[v as usize] == u32::MAX {
+                                        touched.push(v as usize);
+                                    }
+                                    dist[v as usize] = nd;
+                                    flags[v as usize] = flags[u as usize] | st.flags;
+                                    heap.push(Reverse((nd, v)));
+                                }
+                            }
+                        }
+                        done.push((j, out));
                     }
-                }
-            }
-            for &k in &net.adj[u as usize] {
-                let (e, st) = (&net.edges[k as usize], edges[k as usize]);
-                if !st.open {
-                    continue;
-                }
-                // Walking v → u: if u is e.a, people walk b → a.
-                let (v, w) = if e.a == u { (e.b, st.w_ba) } else { (e.a, st.w_ab) };
-                let nd = d.saturating_add(w);
-                if nd <= cutoff && nd < dist[v as usize] {
-                    if dist[v as usize] == u32::MAX {
-                        touched.push(v as usize);
-                    }
-                    dist[v as usize] = nd;
-                    flags[v as usize] = flags[u as usize] | st.flags;
-                    heap.push(Reverse((nd, v)));
-                }
-            }
-        }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    for (j, out) in parts.into_iter().flatten() {
+        per_site[j] = out;
     }
-    out
+    per_site.concat()
 }
 
 #[cfg(test)]

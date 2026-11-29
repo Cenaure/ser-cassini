@@ -21,7 +21,8 @@ A combined map for a central dashboard, with three layers:
 
 1. **Buildings** — OSM footprints (≈260k in the AOI), each with DEM ground elevation.
 2. **Heights** — contour lines from Copernicus DEM (+ optional colour-shaded terrain).
-3. **Water** — Sentinel-1 water mask as polygons (or the radar image).
+3. **Water** — OSM water areas (exact outlines) plus the Sentinel-1 water outside them
+   (or the radar image).
 
 Used for: dashboard display → flood projection (water rising over the DEM from the
 current river) → evacuation sites on high ground outside the projected flood.
@@ -50,6 +51,7 @@ cargo run --release -- evacuate --mode respond --rise-m 3 --modules-available 50
 cargo run --release -- evacuate --request req.json --out evac_out   # full request (= POST body)
 cargo run --release -- predict --city prague --scenario live_trend --horizon-min 60   # live gauges
 cargo run --release -- predict --request scenarios/prague_2002.json --out pred_2002  # offline replay
+cargo run --release -- predict --scenario rainfall --horizon-min 4320 --rain-mm 120 --rain-hours 48 --animate  # rain → stage, frames
 cargo run --release -- predict --dry-run                # check terrain, rivers, gauges, stages only
 cargo run --release -- validate --request … --observed obs.geojson [--observed-aoi …] [--permanent-water …] [--roi …]
 cargo run --release -- <cmd> --help     # --city, --bbox, --res, --days, --vv-db, --vh-db, --dir, …
@@ -80,22 +82,31 @@ Every endpoint takes `?city=<slug|bbox>` (default: the AOI given on the command 
 | `GET /api/evacuation/sites?city=&aoi=&min_hand_m=&min_station_capacity=` | site catalogue: every candidate the site rules accept (no flood, no solve; `evac::catalogue`), with excluded counts. The dashboard's "Sites" view |
 | `GET /api/evacuation/schema` | defaults and example request bodies |
 | `GET /api/prediction/gauges?city=` | live gauges (ČHMÚ / PEGELONLINE): latest stage, trend, ČHMÚ forecast, flood levels. No model run, city need not be prepared |
-| `POST /api/prediction?city=` | V4/V5 prediction; body = `predict::Request` (scenario `live` \| `live_trend` \| `external_forecast` \| `prescribed_stage`, `stages`, `what_if_rise_m`, `gauges`, `river`, `strict`). Returns the manifest, per-gauge stages and `replay_request`. Kept in memory (last 20) |
-| `GET /api/prediction/{id}[/zones.png\|zones.geojson\|context.geojson\|v5_risk.tif\|risk_zones.tif\|stage_m.tif\|depth_proxy_m.tif\|terrain_correction_m.tif]` | a prediction's layers (PNG bounds = city bbox; GeoTIFFs on the UTM grid) |
+| `POST /api/prediction?city=` | V4/V5 prediction; body = `predict::Request` (scenario `live` \| `live_trend` \| `external_forecast` \| `rainfall` \| `prescribed_stage`, `stages`, `what_if_rise_m`, `rainfall`, `step_min`, `gauges`, `river`, `strict`, `animate`). Returns the manifest, per-gauge stages (+ `series`, `rain`), `timeline` (with `animate`) and `replay_request`. Kept in memory (last 20) |
+| `GET /api/prediction/{id}[/frame_{k}.png\|zones.png\|zones.geojson\|context.geojson\|v5_risk.tif\|risk_zones.tif\|stage_m.tif\|depth_proxy_m.tif\|terrain_correction_m.tif]` | a prediction's layers (PNG bounds = city bbox; GeoTIFFs on the UTM grid) |
 | `GET /api/meta` | bbox, size, sources, latest S1 scene, building count, layer list |
 | `GET /api/layers/buildings?bbox=minLon,minLat,maxLon,maxLat` | GeoJSON polygons (`kind`, `name`, `levels`, `height_m`, `ground_m`); max 60k → 413; 503 during first download |
 | `GET /api/layers/contours?interval=10` | GeoJSON lines (`elevation_m`, `major` = every 5th); any whole 1–200 m, built on first request |
-| `GET /api/layers/water` | GeoJSON polygons (`area_m2`) |
+| `GET /api/layers/water` | GeoJSON: OSM water areas (`source: "osm"`, `kind`, `name`, `osm_type`/`osm_id`, `area_m2`) + Sentinel-1 water outside them (`source: "sentinel-1"`, `area_m2`) |
 | `GET /api/raster/{terrain.png,water.png,terrain.tif,water_mask.tif,s1_vv.tif}` | image overlays (bounds = meta bbox) / GeoTIFFs |
-| `POST /api/refresh?layer=water\|terrain\|buildings\|walk\|sites\|population` | force re-download, returns new meta; rebuilds loaded detector inputs |
+| `POST /api/refresh?layer=water\|water_osm\|terrain\|buildings\|walk\|sites\|population` | force re-download, returns new meta; rebuilds loaded detector inputs |
 
 Caching: each layer is built once into `data/` and served from disk afterwards
 (per-layer locks, so concurrent requests trigger one download). Terrain never
 expires. Water is re-fetched only when the catalog (checked every `--check-hours`, 6 h)
 shows a newer S1 scene (then the city's detector inputs are rebuilt in the background).
-OSM layers come from Overpass in n×n tiles (`osm::tiles_for`: ≤0.065° per tile, max 8×8,
-so Prague is 8×8 and a small city fewer) cached in `osm_tiles/` (buildings), `osm_walk/`
-and `osm_sites/`, so an interrupted download resumes. Gzip and CORS are on.
+OSM layers (buildings, walk, sites, rivers, water areas) come from a Geofabrik extract when one covers
+the AOI (`src/pbf.rs`): every preset, and custom bboxes inside a preset or inside central CZ.
+One download per region into `data/osm_pbf/` (Czech Republic ≈ 955 MB; Bratislava needs
+slovakia + austria + hungary), shared by all its cities and resumed after a broken transfer.
+The layers not built yet are extracted in one parallel read (nodes in AOI + 0.05°, then the ways
+using them; water also reads multipolygon relations and, in a third pass, the outline nodes beyond
+the window) into `osm_tiles/pbf.json`, `osm_walk/pbf.json`, `osm_sites/pbf.json`,
+`osm_rivers_raw.json`, `osm_water/pbf.json` in Overpass JSON shape. `OSM_PBF=a.pbf,b.pbf` uses local files,
+`OSM_PBF=off` forces Overpass; `OSM_PBF_MAX_AGE_DAYS` (30) renews the extract. Otherwise (or if
+the extract fails) Overpass in n×n tiles (`osm::tiles_for`: ≤0.065° per tile, max 8×8)
+cached in `osm_tiles/`, `osm_walk/`, `osm_sites/`, so an interrupted download resumes.
+Gzip and CORS are on.
 API only. The frontend is a separate app that consumes these endpoints.
 
 Evacuation: the first request for a city returns 503 `{status: "preparing", progress}` and
@@ -108,8 +119,9 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
 - `src/maps.rs`: Process API bodies + evalscripts (DEM, S1 median, water mask/PNG)
 - `src/layers.rs`: layer builders, cache dir, `meta.json`
 - `src/vector.rs`: GeoTIFF read, contour lines, water polygons (`contour` crate)
-- `src/osm.rs`: Overpass footprints, walk network (`WalkWay`), site candidates (`OsmSite`);
-  mirror rotation, tile cache
+- `src/osm.rs`: footprints, walk network (`WalkWay`), site candidates (`OsmSite`), rivers;
+  source choice (`osm::Layer`), Overpass mirror rotation, tile cache
+- `src/pbf.rs`: Geofabrik regions, extract download, local tag filters (= the Overpass queries)
 - `src/reliefgrid.rs`: client for the ReliefGrid population service (`RELIEFGRID_URL`)
 - `../population-api/` (ReliefGrid): separate Python/FastAPI service, GHSL GHS-POP 2025 (100 m) per grid cell;
   downloads and caches GHSL tiles in `population-api/data/ghsl/`. `GET /api/population/cells`
@@ -117,7 +129,9 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
 - `src/gauges.rs`: ČHMÚ open data (`meta3.json`: WGS_ELE = gauge zero in Bpv, HA = mean stage,
   SPA1–4 flood degrees; `data/<id>.json`: H every 10 min, H_F forecast) and PEGELONLINE (gauge zero
   m NHN, MW, MHW/HHW, W). Cached 1 day (metadata) / 5 min (readings)
-- `src/predict/`: flood prediction. `profile` (OSM main stems, 20 m samples, median → isotonic →
+- `src/rainfall.rs`: Open-Meteo hourly rain/snow over a gauge's approximate catchment (disk of its area,
+  19 points snapped to 0.05°, all gauges in one request — parallel requests got 429), cached 30 min
+- `src/predict/`: flood prediction. `runoff` (rainfall scenario: SCS-CN → Nash cascade → rating curve), `profile` (OSM main stems, 20 m samples, median → isotonic →
   Gaussian, multi-gauge offsets along chainage, k-d tree), `model` (connected flood, V4 correction,
   HAND priority-flood drainage, zones), `stage` (prescribed / live / trend / forecast), `terrain`
   (GEDTM30 GeoTIFF reader), `export` (PNG, GeoTIFF, GeoJSON), `validate` (TP/FP/FN, IoU, recall …)
@@ -229,20 +243,42 @@ Runs are kept in memory only (last 50, lost on restart); at most 2 solve at once
   Karlín church red, Old Town Square orange (V5 over-predicts there), Karlín theatre missed
   (GEDTM30 v1.2 puts it at 200 m). Prediction ~3–6 s per request after the first (base build ~10 s).
 
+- Rainfall scenario (not in the spec, uncalibrated): ČHMÚ meta3 gives the catchment area (`PLO_STA`) and
+  stage/discharge pairs (DRY, HA/QA, SPA1–4 H/Q) + live Q. Catchment rain (past `antecedent_hours` + forecast,
+  × `scale`, + `extra_mm` over `extra_hours`) → SCS-CN excess (`curve_number` 75) → Nash UH (n 3,
+  k = 0.54·A^0.37 h: ~2 days to peak at Prague) → ΔQ since now added to the observed Q → stage via the rating,
+  piecewise linear in √Q (Chuchle pairs give 7.9 m at the 2002 peak of 5160 m³/s; real 7.82 m). Catchment centre:
+  one radius upstream towards the same-stream gauge at RICKM ≈ own + 1.3 r. Reservoirs, snowmelt, routing ignored;
+  flags NO_CATCHMENT / NO_RATING / NO_RAIN_DATA / SNOW / RATING_EXTRAPOLATED. PEGELONLINE gauges have no
+  catchment → latest reading. Zbraslav (weir pool, HA 9.75 m) extrapolates badly beyond its SPA4 2160 m³/s.
+  Prague, 120 mm in 48 h, CN 80: Chuchle 0.43 → 8.15 m at +72 h.
+- Animation (`animate: true`): every scenario gets a stage series on now + k·step (`step_min`, auto ≤ 24 frames,
+  max 48; trend linear, forecast = ČHMÚ H_F, rainfall = runoff; prescribed = 8-step ramp from the latest/mean
+  stage). `model::prepare` (terrain correction, HAND outlets) is shared, `model::flood_at` runs per frame (4
+  threads); each frame is a depth PNG (`frame_{k}.png`, bounds = city bbox) + areas. Zones use the series maximum.
+  Prague: +~2 s for 25 frames, ~180 KB per frame.
+
 ## Data notes / gotchas
 
 - **Why OSM for buildings:** Sentinel-1/2 and the S1 mosaics are 10–20 m pixels. They
   show built-up blocks, not single buildings. OSM in Prague is ~1 m and near-complete.
   Copernicus options at 10 m: Urban Atlas Building Height, GHSL. They are useful for
   population estimates, but they don't give footprints.
-- Water = per-pixel **median** of all S1 IW scenes in the last `--days` (30), Lee 5×5,
+- The water layer shows OSM water areas (`water_osm.json`: `natural=water`, `waterway=riverbank|dock`,
+  `landuse=reservoir|basin`, multipolygons joined and clipped to the AOI) and S1 water only outside
+  them (+2 px). The S1 mask alone is useless as an outline in central Prague: at 20 m the Vltava
+  between the bridges comes out as a string of blobs. Prague: 1907 OSM areas (Vltava ≈ 6.6 km²),
+  83 S1 polygons left, the largest the airport runways. The detector and predictor still use the
+  S1 mask (`water_mask.tif`) as reference water.
+- S1 water = per-pixel **median** of all S1 IW scenes in the last `--days` (30), Lee 5×5,
   `VV < −16.5 dB` and `VH < −23 dB`. A single scene leaves gaps in the river in central
   Prague, where bridges and embankments raise backscatter to −15…−18 dB. Airport runways
   are false positives. Looser thresholds flag grass and fields as water.
 - An explicit `demInstance: "COPERNICUS_30"` returns 403 on this account; omit it.
 - Contours must be traced in pixel space and mapped to lon/lat afterwards. A negative
   `y_step` in the builder flips ring winding, and most water polygons get lost as "holes".
-- Overpass mirrors often return 502/504; the first full download takes 30–60 min.
+- Overpass mirrors often return 502/504 (Nov 2026: overpass-api.de refused connections, kumi
+  dead, only mail.ru answered); Prague over Overpass took hours, hence the PBF path.
   `OVERPASS_URLS=url1,url2` replaces the mirror list (e.g. a self-hosted instance).
 
 ## Next steps

@@ -5,7 +5,9 @@ mod gauges;
 mod layers;
 mod maps;
 mod osm;
+mod pbf;
 mod predict;
+mod rainfall;
 mod reliefgrid;
 mod server;
 mod vector;
@@ -120,9 +122,23 @@ struct PredictArgs {
     /// Prediction request JSON (POST /api/prediction body); flags below override it
     #[arg(long)]
     request: Option<PathBuf>,
-    /// prescribed_stage | live | live_trend | external_forecast
+    /// prescribed_stage | live | live_trend | external_forecast | rainfall
     #[arg(long)]
     scenario: Option<String>,
+    /// Rainfall scenario: what-if storm, catchment-mean mm over --rain-hours from now
+    #[arg(long)]
+    rain_mm: Option<f64>,
+    #[arg(long)]
+    rain_hours: Option<f64>,
+    /// Rainfall scenario: multiplier on the forecast rain
+    #[arg(long)]
+    rain_scale: Option<f64>,
+    /// Rainfall scenario: SCS curve number (wet ≈ 85, dry ≈ 60)
+    #[arg(long)]
+    curve_number: Option<f64>,
+    /// Also write animation frames (frame_K.png + timeline in the manifest)
+    #[arg(long)]
+    animate: bool,
     /// Scenario stage for a gauge, STATION_ID=METRES above gauge zero (repeatable)
     #[arg(long = "stage", value_parser = parse_stage)]
     stages: Vec<(String, f64)>,
@@ -158,6 +174,20 @@ impl PredictArgs {
         if let Some(w) = self.what_if_m {
             r.scenario.what_if_rise_m = w;
         }
+        let rf = &mut r.scenario.rainfall;
+        if let Some(v) = self.rain_mm {
+            rf.extra_mm = v;
+        }
+        if let Some(v) = self.rain_hours {
+            rf.extra_hours = v;
+        }
+        if let Some(v) = self.rain_scale {
+            rf.scale = v;
+        }
+        if let Some(v) = self.curve_number {
+            rf.curve_number = v;
+        }
+        r.animate |= self.animate;
         r.stages.extend(self.stages);
         if self.offline {
             r.gauge_source = predict::GaugeSource::Request;
@@ -288,6 +318,8 @@ fn main() -> Result<()> {
             layers::build_contours(&cfg, interval)?;
             println!("water");
             layers::fetch_water(&cfg)?;
+            println!("OSM water areas");
+            layers::fetch_osm_water(&cfg)?;
             if !no_buildings {
                 println!("buildings");
                 layers::fetch_buildings(&cfg)?;
@@ -382,6 +414,12 @@ fn main() -> Result<()> {
                 for gg in &gs {
                     let s = predict::stage::resolve(gg, &req.scenario, now);
                     println!("  {} {:?}: stage {:?} m, usable {}, {:?}", s.station_id, s.name, s.stage_m, s.usable, s.flags);
+                    if let Some(r) = &s.rain {
+                        println!(
+                            "    rain: catchment {:.0} km², antecedent {} mm, forecast {} mm, excess {} mm, k {} h; Q {} → {} m³/s at {}",
+                            r.catchment_km2, r.antecedent_mm, r.forecast_mm, r.excess_mm, r.nash_k_h, r.discharge_now_m3s, r.peak_discharge_m3s, r.peak_at
+                        );
+                    }
                 }
                 return Ok(());
             }
@@ -470,5 +508,8 @@ fn write_prediction(out: &std::path::Path, base: &predict::Base, p: &predict::Pr
     std::fs::write(out.join("terrain_correction_m.tif"), export::f32_tiff(&p.masks.correction_m, g, "V4 terrain lowering, m")?)?;
     std::fs::write(out.join("zones.geojson"), export::zones_geojson(p, g, 4.0)?.to_string())?;
     std::fs::write(out.join("context.geojson"), export::context_geojson(p).to_string())?;
+    for (k, f) in p.frames.iter().enumerate() {
+        std::fs::write(out.join(format!("frame_{k}.png")), &f.png)?;
+    }
     Ok(())
 }

@@ -1,5 +1,5 @@
+@if (section() === 'city') {
 <section>
-  <div class="state"><span class="dot"></span>FLOOD RESPONSE</div>
   <label class="lbl" for="city">City</label>
   <div class="city-row">
     <select id="city" class="input" (change)="onCity($any($event.target).value)">
@@ -10,29 +10,31 @@
       }
     </select>
     <button class="btn icon" title="Refresh city status (one request)" [disabled]="store.citiesLoading()"
-            (click)="store.loadCities()">↻</button>
+            (click)="store.loadCities()"><i class="ph ph-arrow-clockwise" [class.spin]="store.citiesLoading()"></i></button>
   </div>
   @if (store.citiesError(); as e) {
     <p class="err">{{ e }}</p>
   }
 </section>
+}
 
 @if (store.status(); as s) {
+  @if (section() === 'city') {
   <hr class="rule">
   <section>
     <div class="sec-head">
       <span class="lbl">Data</span>
       @if (s.evacuation_ready) {
-        <span class="pill ok">ready</span>
+        <span class="pill ok">Ready</span>
       } @else if (s.preparing) {
-        <span class="pill busy">preparing</span>
+        <span class="pill busy">Preparing</span>
       } @else {
-        <span class="pill">not prepared</span>
+        <span class="pill">Not prepared</span>
       }
     </div>
     <ul class="layers">
       @for (l of layers(); track l.label) {
-        <li [class.ok]="l.ok"><span class="mark">{{ l.ok ? '●' : '○' }}</span>{{ l.label }}<span class="mono">{{ l.detail }}</span></li>
+        <li [class.ok]="l.ok"><i class="mark ph" [class.ph-check-circle]="l.ok" [class.ph-circle-dashed]="!l.ok"></i>{{ l.label }}<span class="mono">{{ l.detail }}</span></li>
       }
     </ul>
     @if (!s.evacuation_ready) {
@@ -40,8 +42,8 @@
         <p class="note">The server is building this city's inputs. Status refreshes every 20 s while this tab is visible.
           The first OSM download can take 30–60 min.</p>
       } @else {
-        <button class="btn wide" (click)="store.prepare()">
-          {{ allCached() ? 'Load detector inputs (no downloads)' : 'Prepare city data' }}
+        <button class="btn wide primary" (click)="store.prepare()">
+          <i class="ph ph-download-simple"></i>{{ allCached() ? 'Load detector inputs (no downloads)' : 'Prepare city data' }}
         </button>
         @if (cdseMissing()) {
           <p class="note warn">Downloads {{ cdseMissing() }} Copernicus layer(s) from CDSE (uses the request quota) plus OSM data.</p>
@@ -57,61 +59,164 @@
       <p class="err">{{ e }}</p>
     }
   </section>
+  }
 
-  <hr class="rule">
-
+  @if (section() === 'params') {
   <section class="form">
-    <span class="lbl">Scenario</span>
-    <div class="seg" role="group" aria-label="Mode">
+    <span class="lbl">View</span>
+    <div class="seg" role="group" aria-label="View">
+      <button [class.on]="store.mode() === 'sites'" (click)="store.mode.set('sites'); store.saveParams()"
+              title="Every place in the city that can serve as an evacuation spot (high ground, large enough)"><i class="ph ph-buildings"></i>Sites</button>
       <button [class.on]="store.mode() === 'respond'" (click)="store.mode.set('respond'); store.saveParams()"
-              title="Flood projection: river + N m (synthetic flood over HAND)">Respond</button>
-      <button [class.on]="store.mode() === 'plan'" (click)="store.mode.set('plan'); store.saveParams()"
-              title="Before a flood: choose sites on high ground">Plan</button>
+              title="Flood projection from river gauges (or river + N m); opens sites on dry ground and routes people to them"><i class="ph ph-waves"></i>Flood projection</button>
     </div>
-    <label class="field">
-      <span>Modules available</span>
-      <input class="input num" type="number" min="0" max="5000" step="10" [value]="store.modules()"
-             (change)="setModules($any($event.target).value)">
-    </label>
-    <label class="field">
-      <span>District cell</span>
-      <select class="input"
-              (change)="store.districtCellM.set(+$any($event.target).value); store.saveParams()">
-        @for (c of cells; track c) {
-          <option [value]="c" [selected]="c === store.districtCellM()">{{ c }} m</option>
+    @if (store.mode() === 'sites') {
+      @switch (catalogueStatus()) {
+        @case ('loading') { <p class="note">Loading evacuation sites…</p> }
+        @case ('error') {
+          <p class="err">{{ catalogueError() }}</p>
+          <button class="btn wide" (click)="store.loadCatalogue(true)">Try again</button>
         }
-      </select>
-    </label>
-    <label class="check">
-      <input type="checkbox" [checked]="store.limitToView()" (change)="store.limitToView.set($any($event.target).checked)">
-      Only the current map view (faster)
-    </label>
-    @if (store.mode() === 'respond') {
-      <p class="note">Flood rise is set on the bar under the map (now +{{ store.riseM().toFixed(1) }} m).</p>
+        @case ('unprepared') { <p class="note">Prepare the city first.</p> }
+        @default {
+          <p class="note">Places people can go in a flood: at least {{ rules()?.plan_min_hand_m ?? '—' }} m above the river,
+            room for at least {{ fmtInt(rules()?.min_station_capacity) }} people, near a street. Who goes where is shown in
+            <b>Flood projection</b>.</p>
+        }
+      }
+    } @else {
+      <span class="lbl">Flood</span>
+      <div class="seg" role="group" aria-label="Flood source">
+        <button [class.on]="store.floodSource() === 'prediction'" (click)="setSource('prediction')"
+                title="Predicted from live river gauges: DETECTOR V5 = V4 connected flood ∪ HAND screening"><i class="ph ph-gauge"></i>Gauges</button>
+        <button [class.on]="store.floodSource() === 'rise'" (click)="setSource('rise')"
+                title="What-if: every cell up to N m above the river is flooded"><i class="ph ph-arrow-line-up"></i>River + N m</button>
+      </div>
+      @if (store.floodSource() === 'prediction') {
+        <div class="seg small" role="group" aria-label="Scenario">
+          @for (sc of scenarios; track sc.type) {
+            <button [class.on]="store.scenario() === sc.type" [title]="sc.title" (click)="setScenario(sc.type)">{{ sc.label }}</button>
+          }
+        </div>
+        @if (store.scenario() === 'live_trend' || store.scenario() === 'external_forecast' || store.scenario() === 'rainfall') {
+          <label class="field" title="How far ahead; the map animates over it (trend capped at 6 h)">
+            <span>Horizon</span>
+            <select class="input" (change)="store.horizonMin.set(+$any($event.target).value); store.saveParams()">
+              @for (h of horizons(); track h) {
+                <option [value]="h" [selected]="h === store.horizonMin()">{{ fmtHorizon(h) }}</option>
+              }
+            </select>
+          </label>
+        }
+        @if (store.scenario() === 'rainfall') {
+          <label class="field" title="Multiplier on the forecast rain over each gauge's catchment (Open-Meteo)">
+            <span>Forecast rain ×</span>
+            <input class="input num" type="number" min="0" max="10" step="0.5" [value]="store.rainScale()"
+                   (change)="setRain('scale', $any($event.target).value)">
+          </label>
+          <label class="field" title="What-if storm: extra catchment-mean rain from now">
+            <span>Extra storm</span>
+            <span class="pair">
+              <input class="input num" type="number" min="0" max="1000" step="10" [value]="store.rainExtraMm()"
+                     (change)="setRain('extra', $any($event.target).value)"><small>mm in</small>
+              <select class="input" (change)="setRain('hours', $any($event.target).value)">
+                @for (h of stormHours; track h) {
+                  <option [value]="h" [selected]="h === store.rainHours()">{{ h }} h</option>
+                }
+              </select>
+            </span>
+          </label>
+          <label class="field" title="SCS curve number: how much rain runs off (wet soil ≈ 85, average 75, dry ≈ 60)">
+            <span>Runoff (CN)</span>
+            <input class="input num" type="number" min="30" max="98" step="5" [value]="store.curveNumber()"
+                   (change)="setRain('cn', $any($event.target).value)">
+          </label>
+          <p class="note">Rain over each gauge's catchment (last 3 days + forecast) → runoff → discharge → stage through the gauge's
+            rating curve. Uncalibrated screening: reservoirs, snowmelt and routing between gauges are not modelled.</p>
+        }
+        @if (store.scenario() === 'custom') {
+          <p class="note">Set each gauge's stage in the results panel (starts at the latest reading).</p>
+        }
+        <label class="field" title="What-if offset added to every gauge's scenario stage">
+          <span>What-if</span>
+          <span class="pair">
+            <input type="range" class="slider" min="0" max="8" step="0.5" [value]="store.whatIfM()"
+                   aria-label="What-if offset in metres" (input)="store.whatIfM.set(+$any($event.target).value)">
+            <small class="mono">+{{ store.whatIfM().toFixed(1) }} m</small>
+          </span>
+        </label>
+        <button class="btn wide primary" [disabled]="predictDisabled()" (click)="store.predict()">
+          <i class="ph" [class.ph-cloud-lightning]="store.predictionState()?.state !== 'loading'" [class.ph-circle-notch]="store.predictionState()?.state === 'loading'" [class.spin]="store.predictionState()?.state === 'loading'"></i>{{ predictLabel() }}</button>
+        @if (store.predictionState()?.state === 'failed') {
+          <p class="err">{{ store.predictionState()!.error }}</p>
+        }
+        @if (!store.ready()) {
+          <p class="note">Prediction needs the prepared city (terrain and grid).</p>
+        } @else if (!store.status()?.layers?.gedtm30) {
+          <p class="note warn">No GEDTM30 terrain clip: the Copernicus DEM (a surface model) substitutes.</p>
+        }
+        <hr class="rule thin">
+      }
+      <label class="field">
+        <span>Modules available</span>
+        <input class="input num" type="number" min="0" max="5000" step="10" [value]="store.modules()"
+               (change)="setModules($any($event.target).value)">
+      </label>
+      <label class="field" title="Open at most this many new stations; empty = no limit">
+        <span>Max stations</span>
+        <input class="input num" type="number" min="0" step="10" placeholder="no limit" [value]="store.maxStations() ?? ''"
+               (change)="setMaxStations($any($event.target).value)">
+      </label>
+      <label class="field">
+        <span>District cell</span>
+        <select class="input"
+                (change)="store.districtCellM.set(+$any($event.target).value); store.saveParams()">
+          @for (c of cells; track c) {
+            <option [value]="c" [selected]="c === store.districtCellM()">{{ c }} m</option>
+          }
+        </select>
+      </label>
+      <label class="check">
+        <input type="checkbox" [checked]="store.limitToView()" (change)="store.limitToView.set($any($event.target).checked)">
+        Only the current map view (faster)
+      </label>
+      @if (store.floodSource() === 'rise') {
+        <p class="note">Flood rise is set on the dock under the map (now +{{ store.riseM().toFixed(1) }} m).</p>
+      } @else {
+        <p class="note">Evacuation runs on the predicted map shown (V5 envelope: red and orange areas, gray unknown, excluded).</p>
+      }
+      <button class="btn wide accent" [disabled]="computeDisabled()" (click)="store.compute()">
+        <i class="ph" [class.ph-path]="!computing()" [class.ph-circle-notch]="computing()" [class.spin]="computing()"></i>{{ computeLabel() }}</button>
+      @if (store.currentRun()?.state === 'failed') {
+        <p class="err">{{ store.currentRun()!.error }}</p>
+      }
+      <p class="note">Identical parameters are never recomputed: results are cached in this tab and on the server.</p>
     }
-    <button class="btn wide primary" [disabled]="computeDisabled()" (click)="store.compute()">{{ computeLabel() }}</button>
-    @if (store.currentRun()?.state === 'failed') {
-      <p class="err">{{ store.currentRun()!.error }}</p>
-    }
-    <p class="note">Identical parameters are never recomputed: results are cached in this tab and on the server.</p>
   </section>
+  }
 
+  @if (section() === 'runs') {
   @if (store.cityRuns().length) {
-    <hr class="rule">
     <section>
       <span class="lbl">Runs for {{ s.name }}</span>
       <ul class="runs">
         @for (r of store.cityRuns(); track r.key) {
           <li [class.sel]="r.key === store.activeKey()" (click)="store.show(r.key)">
             <span class="r-name">{{ runLabel(r) }}</span>
-            <span class="r-state" [class.bad]="r.state === 'failed'">{{ runState(r) }}</span>
+            <span class="r-state" [class.bad]="r.state === 'failed'">
+              @if (r.state === 'running' || r.state === 'submitting') { <i class="ph ph-circle-notch spin"></i> }{{ runState(r) }}</span>
             @if (r.state === 'failed') {
-              <button class="x" title="Run again" (click)="$event.stopPropagation(); store.recompute(r.key)">↻</button>
+              <button class="x" title="Run again" (click)="$event.stopPropagation(); store.recompute(r.key)"><i class="ph ph-arrow-clockwise"></i></button>
             }
-            <button class="x" title="Forget this run" (click)="$event.stopPropagation(); store.removeRun(r.key)">×</button>
+            <button class="x" title="Forget this run" (click)="$event.stopPropagation(); store.removeRun(r.key)"><i class="ph ph-trash"></i></button>
           </li>
         }
       </ul>
     </section>
+  } @else {
+    <p class="empty"><i class="ph ph-clock-counter-clockwise"></i><span>No runs yet. Compute evacuation points in <b>Scenario</b>.</span></p>
   }
+  }
+} @else if (section() !== 'city') {
+  <p class="empty"><i class="ph ph-map-trifold"></i><span>Pick a city first.</span></p>
 }

@@ -226,18 +226,30 @@ pub struct ModelInput<'a> {
     pub centerline: &'a [bool],
 }
 
-pub fn run(g: &GridSpec, inp: &ModelInput, p: &Params) -> Masks {
+/// The stage-independent part of a run: terrain correction and HAND drainage depend
+/// only on the terrain and the baseline stage, so the frames of an animation share it.
+pub struct Static {
+    pub valid: Vec<bool>,
+    pub baseline: Vec<bool>,
+    pub correction_m: Vec<f32>,
+    pub z_corr: Vec<f32>,
+    pub stream: Vec<bool>,
+    pub outlet: Vec<Option<u32>>,
+}
+
+/// Flood at one scenario stage on top of [`Static`].
+pub struct Flood {
+    pub v4: Vec<bool>,
+    pub hand: Vec<bool>,
+    pub depth_m: Vec<f32>,
+}
+
+pub fn prepare(g: &GridSpec, inp: &ModelInput, p: &Params) -> Static {
     let n = g.len();
     let valid: Vec<bool> = inp.z.iter().map(|v| v.is_finite()).collect();
     let baseline = connected_flood(g, inp.base_h, inp.z, inp.seeds, &valid);
-    let raw_peak = connected_flood(g, inp.peak_h, inp.z, inp.seeds, &valid);
-
     let correction_m = terrain_correction(inp.z, inp.q, inp.dist_m, p);
     let z_corr: Vec<f32> = inp.z.iter().zip(&correction_m).map(|(z, c)| z - c).collect();
-    let margin = p.stage_margin_m as f32;
-    let stage: Vec<f32> = inp.peak_h.iter().map(|h| h + margin).collect();
-    let v4 = connected_flood(g, &stage, &z_corr, inp.seeds, &valid);
-
     // HAND on the original terrain; only the stream cells are lowered.
     let stream: Vec<bool> = (0..n).map(|i| valid[i] && (inp.centerline[i] || inp.seeds[i])).collect();
     let lower = p.hand_channel_lowering_m as f32;
@@ -245,24 +257,45 @@ pub fn run(g: &GridSpec, inp: &ModelInput, p: &Params) -> Masks {
         .map(|i| if stream[i] { inp.z[i].min(inp.base_h[i] - lower) } else { inp.z[i] })
         .collect();
     let outlet = drainage_outlets(g, &cond, &stream);
+    Static { valid, baseline, correction_m, z_corr, stream, outlet }
+}
+
+/// V4 and HAND for the stage surface `peak_h` (without margin).
+pub fn flood_at(g: &GridSpec, st: &Static, inp: &ModelInput, peak_h: &[f32], p: &Params) -> Flood {
+    let n = g.len();
+    let margin = p.stage_margin_m as f32;
+    let stage: Vec<f32> = peak_h.iter().map(|h| h + margin).collect();
+    let v4 = connected_flood(g, &stage, &st.z_corr, inp.seeds, &st.valid);
     // Threshold peakH[outlet] + margin = ref + rise + margin with ref = baseH[outlet]
     // (identical to the legacy median rise when one gauge sets a constant rise).
     let hand: Vec<bool> = (0..n)
         .map(|i| {
-            stream[i]
-                || (valid[i]
+            st.stream[i]
+                || (st.valid[i]
                     && (inp.dist_m[i] as f64) <= p.hand_corridor_m
-                    && outlet[i].is_some_and(|o| {
-                        let t = inp.peak_h[o as usize] + margin;
+                    && st.outlet[i].is_some_and(|o| {
+                        let t = peak_h[o as usize] + margin;
                         inp.base_h[o as usize].is_finite() && t.is_finite() && inp.z[i] <= t
                     }))
         })
         .collect();
-    let v5: Vec<bool> = v4.iter().zip(&hand).map(|(a, b)| *a || *b).collect();
     let depth_m = (0..n)
-        .map(|i| if v4[i] { (stage[i] - z_corr[i]).max(0.0) } else { f32::NAN })
+        .map(|i| if v4[i] { (stage[i] - st.z_corr[i]).max(0.0) } else { f32::NAN })
         .collect();
-    Masks { valid, baseline, raw_peak, v4, hand, v5, correction_m, depth_m }
+    Flood { v4, hand, depth_m }
+}
+
+#[cfg(test)]
+pub fn run(g: &GridSpec, inp: &ModelInput, p: &Params) -> Masks {
+    let st = prepare(g, inp, p);
+    run_with(g, st, inp, p)
+}
+
+pub fn run_with(g: &GridSpec, st: Static, inp: &ModelInput, p: &Params) -> Masks {
+    let raw_peak = connected_flood(g, inp.peak_h, inp.z, inp.seeds, &st.valid);
+    let Flood { v4, hand, depth_m } = flood_at(g, &st, inp, inp.peak_h, p);
+    let v5: Vec<bool> = v4.iter().zip(&hand).map(|(a, b)| *a || *b).collect();
+    Masks { valid: st.valid, baseline: st.baseline, raw_peak, v4, hand, v5, correction_m: st.correction_m, depth_m }
 }
 
 /// Mutually exclusive placement zones (spec §7.1).

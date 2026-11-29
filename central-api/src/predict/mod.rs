@@ -11,6 +11,7 @@
 pub mod export;
 pub mod model;
 pub mod profile;
+pub mod runoff;
 pub mod stage;
 pub mod terrain;
 pub mod validate;
@@ -75,6 +76,9 @@ pub struct Request {
     pub aoi: Option<[f64; 4]>,
     /// "Now" for live scenarios (RFC 3339), default the current time.
     pub reference_time: Option<String>,
+    /// Also compute animation frames: the flood at each step of the gauges' stage
+    /// series (time-varying scenarios) or a ramp from the baseline (prescribed).
+    pub animate: bool,
 }
 
 impl Request {
@@ -83,6 +87,10 @@ impl Request {
         if !(s.horizon_min >= 0.0 && s.trend_window_min > 0.0 && s.max_age_min > 0.0) {
             bail!("scenario: horizon_min ≥ 0, trend_window_min > 0 and max_age_min > 0 required");
         }
+        if !(s.step_min >= 0.0) {
+            bail!("scenario.step_min must be ≥ 0 (0 = automatic)");
+        }
+        s.rainfall.validate()?;
         if !(-10.0..=15.0).contains(&s.what_if_rise_m) {
             bail!("scenario.what_if_rise_m must be within −10…15 m");
         }
@@ -123,6 +131,12 @@ pub fn resolve_gauges(req: &Request, bbox: [f64; 4]) -> (Vec<Gauge>, Vec<String>
     for g in &mut out {
         if let Some(&s) = req.stages.get(&g.station_id) {
             g.stage_m = Some(s);
+        }
+    }
+    if req.scenario.kind == stage::ScenarioType::Rainfall {
+        let rp = &req.scenario.rainfall;
+        if rp.hourly_mm.is_empty() || rp.antecedent_hours > 0.0 {
+            crate::rainfall::fill(&mut out, rp.antecedent_hours, req.scenario.horizon_min, &mut notes);
         }
     }
     (out, notes)
@@ -294,7 +308,25 @@ pub struct Prediction {
     pub manifest: Value,
     /// The gauged centerlines, lon/lat, for display.
     pub centerlines: Vec<(Option<String>, Vec<[f64; 2]>, bool)>,
+    /// Animation frames (`Request::animate`): depth overlays, bounds = city bbox.
+    pub frames: Vec<Frame>,
 }
+
+/// The flood at one step of the scenario.
+pub struct Frame {
+    pub png: Vec<u8>,
+    pub info: Value,
+}
+
+/// How the frames advance: along the gauges' series, or a ramp to a prescribed stage.
+#[derive(Clone, Copy, PartialEq)]
+enum Timeline {
+    Time,
+    Ramp,
+}
+
+/// Frames of a prescribed scenario: baseline → stage in this many steps.
+const RAMP_STEPS: usize = 8;
 
 fn seg_dist(p: [f64; 2], line: &[[f64; 2]]) -> f64 {
     line.windows(2).map(|w| crate::evac::grid::seg_dist(p, w[0], w[1])).fold(f64::INFINITY, f64::min)
@@ -377,6 +409,8 @@ pub fn predict(base: &Base, req: &Request, gauges: &[Gauge], notes: &[String]) -
 
     // ---- profiles of gauged rivers ----
     let mut profiles: Vec<(Profile, Vec<f64>, Vec<f64>)> = Vec::new();
+    // (gauge index, profile sample) of every anchor, per profile.
+    let mut profile_anchors: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut profile_info = Vec::new();
     for (ri, r) in rivers.iter().enumerate() {
         if anchors[ri].is_empty() {
@@ -391,11 +425,14 @@ pub fn predict(base: &Base, req: &Request, gauges: &[Gauge], notes: &[String]) -
         };
         let tree = KdTree::new(&p.pts);
         let mut a = Vec::new();
+        let mut ak = Vec::new();
         for &(k, bh, ph) in &anchors[ri] {
             let (d, sample) = tree.nearest(g.to_utm(stages[k].longitude, stages[k].latitude)).unwrap();
             a.push(Anchor { sample: sample as usize, base_h: bh, peak_h: ph });
+            ak.push((k, sample as usize));
             stages[k].snap_m = Some((d * 10.0).round() / 10.0);
         }
+        profile_anchors.push(ak);
         let (bh, ph) = profile::stages(&p, &a);
         profile_info.push(json!({
             "river": r.name, "length_km": (r.length_m() / 100.0).round() / 10.0, "samples": p.pts.len(),
@@ -446,11 +483,89 @@ pub fn predict(base: &Base, req: &Request, gauges: &[Gauge], notes: &[String]) -
         }
     }
     let near_any = if all_pts.len() > pts.len() { Some(profile::nearest_all(g, &KdTree::new(&all_pts))) } else { None };
-    let masks = model::run(
-        g,
-        &model::ModelInput { z: &base.z, q: &base.q, base_h: &base_h, peak_h: &peak_h, dist_m: &dist_m, seeds: &seeds, centerline: &centerline },
-        &PARAMS,
-    );
+    let inp = model::ModelInput { z: &base.z, q: &base.q, base_h: &base_h, peak_h: &peak_h, dist_m: &dist_m, seeds: &seeds, centerline: &centerline };
+    let st = model::prepare(g, &inp, &PARAMS);
+
+    // ---- animation frames: the same model at each step's gauge stages ----
+    let aoi = req.aoi.unwrap_or(base.bbox);
+    let in_aoi: Vec<bool> = (0..n)
+        .map(|i| {
+            let [lon, lat] = g.to_lonlat(g.center(i));
+            lon >= aoi[0] && lon <= aoi[2] && lat >= aoi[1] && lat <= aoi[3]
+        })
+        .collect();
+    let cell_km2 = g.cell * g.cell / 1e6;
+    let timeline = if req.scenario.kind == stage::ScenarioType::PrescribedStage {
+        Timeline::Ramp
+    } else {
+        Timeline::Time
+    };
+    let n_frames = match timeline {
+        Timeline::Ramp => RAMP_STEPS + 1,
+        Timeline::Time => stages.iter().filter(|s| s.usable).map(|s| s.series.len()).max().unwrap_or(0),
+    };
+    let (step_min, _) = req.scenario.frames();
+    let mut frames = Vec::new();
+    if req.animate && n_frames > 1 && !profiles.is_empty() {
+        // Stage of gauge k at frame f (m above gauge zero).
+        let stage_at = |k: usize, f: usize| -> f64 {
+            let s = &stages[k];
+            match timeline {
+                Timeline::Time => s.stage_at(f).unwrap_or_default(),
+                Timeline::Ramp => {
+                    let top = s.stage_m.unwrap_or_default();
+                    let from = s.observed_stage_m.or(s.baseline_stage_m).unwrap_or(top).min(top);
+                    from + (top - from) * f as f64 / RAMP_STEPS as f64
+                }
+            }
+        };
+        let pix = export::pixel_cells(g, base.bbox, base.png_size);
+        let threads = std::thread::available_parallelism().map_or(2, |c| c.get()).min(4);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
+        use rayon::prelude::*;
+        frames = pool.install(|| {
+            (0..n_frames)
+                .into_par_iter()
+                .map(|f| {
+                    let mut sp_f: Vec<f32> = Vec::with_capacity(pts.len());
+                    for ((p, _, _), ak) in profiles.iter().zip(&profile_anchors) {
+                        let a: Vec<Anchor> = ak
+                            .iter()
+                            .map(|&(k, sample)| Anchor { sample, base_h: stages[k].base_h_m.unwrap(), peak_h: stages[k].gauge_zero_m + stage_at(k, f) })
+                            .collect();
+                        sp_f.extend(profile::stages(p, &a).1.iter().map(|&v| v as f32));
+                    }
+                    let peak_f: Vec<f32> = nearest.iter().map(|x| if x.1 == u32::MAX { f32::NAN } else { sp_f[x.1 as usize] }).collect();
+                    let fl = model::flood_at(g, &st, &inp, &peak_f, &PARAMS);
+                    let count = |m: &dyn Fn(usize) -> bool| ((0..n).filter(|&i| in_aoi[i] && m(i)).count() as f64 * cell_km2 * 1000.0).round() / 1000.0;
+                    // Over land only: the channel's depth proxy carries DEM artefacts.
+                    let max_depth = (0..n).filter(|&i| in_aoi[i] && fl.v4[i] && !st.baseline[i] && !base.permanent_water[i]).map(|i| fl.depth_m[i]).fold(0.0f32, f32::max);
+                    let mut gauges = serde_json::Map::new();
+                    for (k, s) in stages.iter().enumerate().filter(|(_, s)| s.usable) {
+                        gauges.insert(s.station_id.clone(), json!((stage_at(k, f) * 100.0).round() / 100.0));
+                    }
+                    let time = match timeline {
+                        Timeline::Time => Some(now + chrono::Duration::seconds((f as f64 * step_min * 60.0) as i64)),
+                        Timeline::Ramp => None,
+                    };
+                    let info = json!({
+                        "index": f,
+                        "time": time.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                        "hours": time.map(|t| ((t - now).num_minutes() as f64 / 6.0).round() / 10.0),
+                        "fraction": (timeline == Timeline::Ramp).then(|| f as f64 / RAMP_STEPS as f64),
+                        "stages_m": gauges,
+                        "areas_km2": {
+                            "v4_additional": count(&|i| fl.v4[i] && !st.baseline[i]),
+                            "v5_additional": count(&|i| (fl.v4[i] || fl.hand[i]) && !st.baseline[i]),
+                        },
+                        "max_depth_on_land_m": (max_depth * 100.0).round() / 100.0,
+                    });
+                    Frame { png: export::depth_png(&pix, base.png_size, &st.baseline, &fl), info }
+                })
+                .collect::<Vec<_>>()
+        });
+    }
+    let masks = model::run_with(g, st, &inp, &PARAMS);
     let covered: Vec<bool> = (0..n)
         .map(|i| {
             let ungauged_near = near_any.as_ref().is_some_and(|na| {
@@ -465,14 +580,6 @@ pub fn predict(base: &Base, req: &Request, gauges: &[Gauge], notes: &[String]) -
     let stage_used: Vec<f32> = peak_h.iter().map(|h| h + margin).collect();
 
     // ---- areas inside the AOI ----
-    let aoi = req.aoi.unwrap_or(base.bbox);
-    let in_aoi: Vec<bool> = (0..n)
-        .map(|i| {
-            let [lon, lat] = g.to_lonlat(g.center(i));
-            lon >= aoi[0] && lon <= aoi[2] && lat >= aoi[1] && lat <= aoi[3]
-        })
-        .collect();
-    let cell_km2 = g.cell * g.cell / 1e6;
     let km2 = |f: &dyn Fn(usize) -> bool| ((0..n).filter(|&i| in_aoi[i] && f(i)).count() as f64 * cell_km2 * 1000.0).round() / 1000.0;
     let m = &masks;
     let pw = &base.permanent_water;
@@ -536,9 +643,20 @@ pub fn predict(base: &Base, req: &Request, gauges: &[Gauge], notes: &[String]) -
             "0": "unknown (gray): ¬K — exclude from automatic placement, review required",
         },
         "warnings": warnings,
+        "timeline": if frames.is_empty() { Value::Null } else { json!({
+            "kind": if timeline == Timeline::Ramp { "ramp" } else { "time" },
+            "step_min": if timeline == Timeline::Time { json!(step_min) } else { Value::Null },
+            "description": if timeline == Timeline::Ramp {
+                "prescribed stages reached in equal steps from the latest reading (or the mean stage); no timing implied"
+            } else {
+                "the flood at each step of the gauges' stage series (now + k · step_min); the zones use the maximum"
+            },
+            "legend": { "depth_m": [[0.0, "#c6dbef"], [0.5, "#6baed6"], [1.5, "#2171b5"], [3.0, "#08519c"], [5.0, "#08306b"]], "hand_only": "#fd8d3c", "water": "#1f4e9c" },
+            "frames": frames.iter().map(|f| f.info.clone()).collect::<Vec<_>>(),
+        }) },
     });
     let centerlines = rivers.iter().enumerate().map(|(ri, r)| (r.name.clone(), r.line.iter().map(|&p| g.to_lonlat(p)).collect(), anchored[ri])).collect();
-    Ok(Prediction { masks, zones, stage_used, gauges: stages, manifest, centerlines })
+    Ok(Prediction { masks, zones, stage_used, gauges: stages, manifest, centerlines, frames })
 }
 
 /// Request that replays a prediction as prescribed stages (what the evacuation
@@ -553,6 +671,7 @@ pub fn replay_request(req: &Request, p: &Prediction, gauges: &[Gauge]) -> Reques
             gg.stage_m = s.stage_m;
             gg.measurements.clear();
             gg.forecast.clear();
+            gg.rainfall.clear();
             Some(gg)
         })
         .collect();
@@ -561,11 +680,12 @@ pub fn replay_request(req: &Request, p: &Prediction, gauges: &[Gauge]) -> Reques
         gauges: used,
         stages: HashMap::new(),
         exclude: Vec::new(),
-        scenario: Scenario { kind: stage::ScenarioType::PrescribedStage, what_if_rise_m: 0.0, ..req.scenario.clone() },
+        scenario: Scenario { kind: stage::ScenarioType::PrescribedStage, what_if_rise_m: 0.0, rainfall: Default::default(), ..req.scenario.clone() },
         river: req.river.clone(),
         strict: req.strict,
         aoi: req.aoi,
         reference_time: None,
+        animate: false,
     }
 }
 

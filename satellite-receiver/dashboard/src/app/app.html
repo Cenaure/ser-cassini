@@ -1,23 +1,80 @@
-<aside id="left" class="panel"><app-city-panel /></aside>
+<app-flood-map />
 
-<main id="center">
-  <app-flood-map />
-  <div class="timebar"><app-flood-bar /></div>
-</main>
+<!-- Brand + city: hovering it opens the City & data panel -->
+<header class="brand glass" (mouseenter)="enter('city')" (mouseleave)="leave()" (click)="toggle('city')">
+  <app-logo class="brand-logo" />
+  <div class="brand-meta">
+    <span class="lbl">Flood response</span>
+    <span class="brand-city">{{ store.city()?.name ?? 'Select a city' }}</span>
+  </div>
+  <span class="pill" [class.ok]="readiness().cls === 'ok'" [class.busy]="readiness().cls === 'busy'">{{ readiness().text }}</span>
+</header>
 
-<aside id="right" class="panel"><app-results-panel /></aside>
+<nav class="rail rail-left glass" aria-label="Panels">
+  @for (t of leftTabs; track t.id) {
+    <button class="rail-btn" [class.on]="open() === t.id" [class.pin]="pinned() && open() === t.id" [attr.aria-label]="t.label"
+            [attr.aria-expanded]="open() === t.id" (mouseenter)="enter(t.id)" (mouseleave)="leave()" (click)="toggle(t.id)">
+      <i class="ph" [class]="t.icon"></i>
+      @if (t.id === 'runs' && store.runningCount()) { <span class="badge">{{ store.runningCount() }}</span> }
+    </button>
+  }
+</nav>
 
-<footer id="bottom">
-  <span class="conf"><b>API requests:</b> {{ api.requestCount() }}</span>
-  @if (store.runningCount()) {
-    <span class="conf"><b>Solving:</b> {{ store.runningCount() }} run(s)</span>
-  }
-  @if (provenance(); as p) {
-    <span class="conf"><b>Population:</b> {{ p.population }}</span>
-    <span class="conf"><b>Flood:</b> {{ p.flood }}</span>
-    <span class="conf"><b>Grid:</b> {{ p.grid }} m</span>
-  }
-  @for (l of store.result()?.limitations ?? []; track $index) {
-    <span class="conf">{{ l }}</span>
-  }
+<nav class="rail rail-right glass" aria-label="Results">
+  <button class="rail-btn" [class.on]="open() === 'results'" [class.pin]="pinned() && open() === 'results'" aria-label="Results"
+          [attr.aria-expanded]="open() === 'results'" (mouseenter)="enter('results')" (mouseleave)="leave()" (click)="toggle('results')">
+    <i class="ph ph-chart-bar-horizontal"></i>
+    @if (store.result() || store.prediction() || store.catalogue()) { <span class="badge dot"></span> }
+  </button>
+</nav>
+
+@for (t of leftTabs; track t.id) {
+  <section class="fp fp-left glass" [class.open]="open() === t.id" [class.panel-city]="t.id === 'city'"
+           [attr.aria-hidden]="open() !== t.id" (mouseenter)="enter(t.id)" (mouseleave)="leave()">
+    <header class="fp-head">
+      <i class="ph" [class]="t.icon"></i>
+      <h2>{{ t.label }}</h2>
+      <button class="fp-pin" [class.on]="pinned() && open() === t.id" [title]="pinned() ? 'Unpin (Esc)' : 'Keep open'"
+              (click)="pinned() ? close() : toggle(t.id)">
+        <i class="ph" [class.ph-push-pin]="!pinned()" [class.ph-x]="pinned()"></i>
+      </button>
+    </header>
+    <div class="fp-body"><app-city-panel [section]="t.id" /></div>
+  </section>
+}
+
+<section class="fp fp-right glass" [class.open]="open() === 'results'" [attr.aria-hidden]="open() !== 'results'"
+         (mouseenter)="enter('results')" (mouseleave)="leave()">
+  <header class="fp-head">
+    <i class="ph ph-chart-bar-horizontal"></i>
+    <h2>{{ resultsTitle() }}</h2>
+    <button class="fp-pin" [class.on]="pinned() && open() === 'results'" [title]="pinned() ? 'Unpin (Esc)' : 'Keep open'"
+            (click)="pinned() ? close() : toggle('results')">
+      <i class="ph" [class.ph-push-pin]="!pinned()" [class.ph-x]="pinned()"></i>
+    </button>
+  </header>
+  <div class="fp-body"><app-results-panel /></div>
+</section>
+
+@if (store.mode() === 'respond') {
+  <div class="dock glass"><app-flood-bar /></div>
+}
+
+<!-- Status chip: expands on hover -->
+<footer class="status glass" tabindex="0">
+  <span class="status-led" [class.busy]="store.runningCount()"></span>
+  <span class="mono">{{ api.requestCount() }} req</span>
+  @if (store.runningCount()) { <span class="mono">· solving {{ store.runningCount() }}</span> }
+  <div class="status-more">
+    @if (provenance(); as p) {
+      <span><b>Population</b> {{ p.population }}</span>
+      <span><b>Flood</b> {{ p.flood }}</span>
+      <span><b>Grid</b> {{ p.grid }} m</span>
+    } @else {
+      <span>No run shown</span>
+    }
+    @for (l of store.result()?.limitations ?? []; track $index) {
+      <span class="lim">{{ l }}</span>
+    }
+  </div>
 </footer>
